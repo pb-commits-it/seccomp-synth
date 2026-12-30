@@ -2,7 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use seccomp_synth::arch::{all_syscalls, Arch};
-use seccomp_synth::audit::{AuditFinding, AuditReport, AuditSeverity, EscapeGraph, AUDIT_RULE_IDS};
+use seccomp_synth::audit::{
+    AuditFinding, AuditReport, AuditSeverity, EscapeGraph, AUDIT_RULE_IDS, ESCAPE_GRAPH_RULE_IDS,
+};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -435,5 +437,91 @@ fn svg_plates_zero_external_fetches_and_ofl_guard() {
                 "{rel} should use pure system fallback font stacks without proprietary/RFN font names"
             );
         }
+    }
+}
+
+#[test]
+fn escape_graph_rules_and_v02_version_parity() {
+    assert_eq!(ESCAPE_GRAPH_RULE_IDS.len(), 6);
+    assert_eq!(ESCAPE_GRAPH_RULE_IDS[0], "SEG001");
+    assert_eq!(ESCAPE_GRAPH_RULE_IDS[5], "SEG006");
+
+    // Verify every exported SEG001..SEG006 rule ID has a dedicated non-fallback SARIF title.
+    let synthetic = AuditReport {
+        arch: Arch::X86_64,
+        rules_analyzed: ESCAPE_GRAPH_RULE_IDS.len(),
+        findings: ESCAPE_GRAPH_RULE_IDS
+            .iter()
+            .enumerate()
+            .map(|(i, id)| AuditFinding {
+                rule_id: (*id).to_string(),
+                severity: AuditSeverity::Critical,
+                syscall: Some("mount".to_string()),
+                line: Some(i + 1),
+                message: format!("synthetic escape-graph finding for {id}"),
+                remediation: "synthetic remediation".to_string(),
+                witness_args: None,
+                chain_path: vec![format!("prim:leg_{i}"), "state:s".into(), "risk:r".into()],
+            })
+            .collect(),
+        escape_graph: EscapeGraph::default(),
+    };
+    let sarif_text = synthetic
+        .to_sarif_json("synthetic.caps")
+        .expect("SARIF serializes");
+    let sarif: serde_json::Value = serde_json::from_str(&sarif_text).expect("valid SARIF JSON");
+    let rules = sarif["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .expect("SARIF rules array");
+    assert_eq!(rules.len(), ESCAPE_GRAPH_RULE_IDS.len());
+    for (id, rule_obj) in ESCAPE_GRAPH_RULE_IDS.iter().zip(rules.iter()) {
+        assert_eq!(rule_obj["id"].as_str(), Some(*id));
+        let title = rule_obj["shortDescription"]["text"]
+            .as_str()
+            .expect("rule title");
+        assert!(
+            !title.is_empty() && title != "Seccomp policy security finding",
+            "SARIF title for {id} fell back to generic string: '{title}'"
+        );
+    }
+
+    // Documentation & CLI parity for SEG001..SEG006.
+    for rel in [
+        "README.md",
+        "crates/seccomp-synth/src/audit.rs",
+        "crates/seccomp-synth-cli/src/main.rs",
+    ] {
+        let text = read_ws(rel);
+        assert!(
+            text.contains("SEG001") && text.contains("SEG006"),
+            "{rel} must document SEG001..SEG006 escape-graph rules"
+        );
+    }
+
+    // Version 0.2.0 parity across Cargo.toml, Cargo.lock local packages, and both SVG plates.
+    let cargo_toml = read_ws("Cargo.toml");
+    assert!(
+        cargo_toml.contains(r#"version = "0.2.0""#),
+        "Cargo.toml workspace version must be 0.2.0"
+    );
+
+    let cargo_lock = read_ws("Cargo.lock");
+    for pkg in ["seccomp-synth", "seccomp-synth-cli"] {
+        let expected_block = format!("name = \"{pkg}\"\nversion = \"0.2.0\"");
+        assert!(
+            cargo_lock.contains(&expected_block),
+            "Cargo.lock must pin local package '{pkg}' at version 0.2.0"
+        );
+    }
+
+    for rel in [
+        "assets/seccomp-synth-plate.svg",
+        "assets/seccomp-synth-plate-dark.svg",
+    ] {
+        let svg = read_ws(rel);
+        assert!(
+            svg.contains("01 · v0.2.0"),
+            "{rel} must carry release tag '01 · v0.2.0'"
+        );
     }
 }

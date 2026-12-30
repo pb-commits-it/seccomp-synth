@@ -11,8 +11,8 @@ use seccomp_synth::dsl::parse_caps;
 use seccomp_synth::vm::eval_cbpf_unchecked_with_steps;
 use seccomp_synth::SeccompData;
 
-fn sparse_policy(n: usize) -> seccomp_synth::PolicyAst {
-    let mut src = String::from("arch = x86_64\ndefault_action = errno(ENOSYS)\n");
+fn sparse_policy(arch: Arch, n: usize) -> seccomp_synth::PolicyAst {
+    let mut src = format!("arch = {arch}\ndefault_action = errno(ENOSYS)\n");
     for i in 0..n {
         src.push_str(&format!("allow syscall {}\n", i * 2));
     }
@@ -56,11 +56,11 @@ fn live_profile(n: usize) -> seccomp_synth::PolicyAst {
     parse_caps(&src).unwrap()
 }
 
-fn main() {
-    println!("=== 1. SPARSE NON-ADJACENT PATH-LENGTH SCALING (x86_64) ===");
+fn print_sparse_scaling(arch: Arch) {
+    println!("=== 1. SPARSE NON-ADJACENT PATH-LENGTH SCALING ({arch}) ===");
     println!("N | BST_insns | BST_max_path | OPT_hot_steps | LIN_insns | LIN_max_path | Reduction");
     for n in [10usize, 40, 80, 160, 300] {
-        let p = sparse_policy(n);
+        let p = sparse_policy(arch, n);
         let bst = measure_dispatch_metrics(&p, DispatchStrategy::BalancedBst).unwrap();
         let lin = measure_dispatch_metrics(&p, DispatchStrategy::Linear).unwrap();
         let opt_prog = compile_bpf_with_options(
@@ -70,7 +70,7 @@ fn main() {
         .unwrap();
         let hot = SeccompData {
             nr: ((n - 1) * 2) as i32,
-            arch: Arch::X86_64.audit_arch(),
+            arch: arch.audit_arch(),
             instruction_pointer: 0,
             args: [0; 6],
         };
@@ -81,6 +81,12 @@ fn main() {
             bst.insn_count, bst.max_path_len, opt_steps, lin.insn_count, lin.max_path_len, ratio
         );
     }
+}
+
+fn main() {
+    print_sparse_scaling(Arch::X86_64);
+    println!();
+    print_sparse_scaling(Arch::Aarch64);
 
     println!(
         "\n=== 2. PREDICATED 80- & 300-SYSCALL PROFILE METRICS (getrandom nr=318 at tail) ==="
