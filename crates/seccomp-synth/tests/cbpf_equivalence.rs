@@ -378,3 +378,412 @@ fn weighted_optimal_bst_shortens_hot_syscall_path_and_verifier_rejects_malformed
         Err(VerifyError::DivisionByZero { .. })
     ));
 }
+
+fn arb_full_range_policy() -> impl Strategy<Value = PolicyAst> {
+    (
+        prop_oneof![Just(Arch::X86_64), Just(Arch::Aarch64)],
+        arb_action(),
+        prop::collection::vec(
+            (0u32..462, arb_action(), prop::option::of(arb_expr(2))),
+            1..14,
+        ),
+    )
+        .prop_map(|(arch, default_action, raw_rules)| {
+            let mut weights = BTreeMap::new();
+            let rules: Vec<PolicyRule> = raw_rules
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (syscall, action, predicate))| {
+                    weights.insert(syscall, (idx as u64 + 1) * 10);
+                    PolicyRule {
+                        action,
+                        syscall,
+                        syscall_name: format!("nr_{syscall}"),
+                        predicate,
+                        origin: RuleOrigin::User { line: idx + 1 },
+                    }
+                })
+                .collect();
+            PolicyAst {
+                name: Some("multi-arch-prop".into()),
+                arch,
+                default_action,
+                capabilities: Vec::new(),
+                rules,
+                weights,
+            }
+        })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+    #[test]
+    fn multi_arch_differential_all_strategies_and_canonical_match(policy in arb_full_range_policy()) {
+        use seccomp_synth::ir::normalize_policy;
+        use seccomp_synth::vm::equiv::{
+            check_all_strategies_equivalent, check_equivalence, EquivalenceOptions, EvalTarget,
+        };
+
+        let opts = EquivalenceOptions {
+            arch: policy.arch,
+            seed: 0x5ecc_0003_2026_1230,
+            random_samples: 256,
+            require_abi_guards: true,
+        };
+        let reports = check_all_strategies_equivalent(&policy, opts).expect("all strategies verify");
+        prop_assert_eq!(reports.len(), 3);
+        for (_, rep) in reports {
+            prop_assert!(rep.no_counterexample_found, "mismatch: {:?}", rep.mismatch);
+            prop_assert!(rep.abi_guards_verified);
+        }
+
+        let canonical = normalize_policy(&policy).expect("canonical normalizes");
+        let prog = compile_bpf(&policy).expect("compiles");
+        let rep = check_equivalence(EvalTarget::Cbpf(&prog), EvalTarget::Canonical(&canonical), opts)
+            .expect("equiv check succeeds");
+        prop_assert!(rep.no_counterexample_found, "canonical mismatch: {:?}", rep.mismatch);
+        prop_assert!(rep.abi_guards_verified);
+    }
+}
+
+#[test]
+fn multi_arch_differential_fault_injection_mutants_and_negative_control() {
+    use seccomp_synth::arch::{AUDIT_ARCH_AARCH64, AUDIT_ARCH_ARM};
+    use seccomp_synth::oci::compile_oci_seccomp;
+    use seccomp_synth::vm::equiv::{
+        check_equivalence, decode_kernel_seccomp_action, EquivalenceError, EquivalenceOptions,
+        EvalTarget, KernelRetClass, ProbeCategory, MAX_EQUIV_SAMPLES,
+    };
+    use seccomp_synth::vm::opcodes::{
+        BPF_ABS, BPF_JEQ, BPF_JGE, BPF_JGT, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W,
+    };
+    use seccomp_synth::SockFilter;
+
+    // Kernel SECCOMP_RET_* action decoding checks.
+    assert_eq!(
+        decode_kernel_seccomp_action(0x8000_0000),
+        KernelRetClass::AlwaysKills
+    );
+    assert_eq!(
+        decode_kernel_seccomp_action(0x0000_0000),
+        KernelRetClass::AlwaysKills
+    );
+    assert_eq!(
+        decode_kernel_seccomp_action(0x0003_0000),
+        KernelRetClass::AlwaysBlocks
+    );
+    assert_eq!(
+        decode_kernel_seccomp_action(0x0005_0001),
+        KernelRetClass::AlwaysBlocks
+    );
+    assert_eq!(
+        decode_kernel_seccomp_action(0x7ff0_0000),
+        KernelRetClass::ConditionallyPermissive
+    );
+    assert_eq!(
+        decode_kernel_seccomp_action(0x7fc0_0000),
+        KernelRetClass::ConditionallyPermissive
+    );
+    assert_eq!(
+        decode_kernel_seccomp_action(0x7ffc_0000),
+        KernelRetClass::Permissive
+    );
+    assert_eq!(
+        decode_kernel_seccomp_action(0x7fff_0000),
+        KernelRetClass::Permissive
+    );
+    assert_eq!(
+        decode_kernel_seccomp_action(0x1234_0000),
+        KernelRetClass::UnknownAction
+    );
+    assert_eq!(AUDIT_ARCH_ARM, 0x4000_0028);
+
+    // Non-kill-default x86_64 policy for mutation tests 1, 2, 4, 6, 7.
+    let x86_policy = parse_caps(
+        r#"
+        arch = x86_64
+        default_action = errno(EPERM)
+        allow syscall ioctl where arg1 == TCGETS
+        allow syscall read where arg2 >= 4096
+        allow syscall getpid
+    "#,
+    )
+    .unwrap();
+    let x86_prog = compile_bpf(&x86_policy).unwrap();
+    let x86_opts = EquivalenceOptions::new(Arch::X86_64);
+
+    // Sample limit DoS guard.
+    let too_many = EquivalenceOptions {
+        random_samples: MAX_EQUIV_SAMPLES + 1,
+        ..x86_opts
+    };
+    assert!(matches!(
+        check_equivalence(
+            EvalTarget::Cbpf(&x86_prog),
+            EvalTarget::Policy(&x86_policy),
+            too_many
+        ),
+        Err(EquivalenceError::TooManySamples { .. })
+    ));
+
+    // Mutant 1: Drop hi32 load/compare on ioctl arg1 == TCGETS (arg1 hi32 offset = 16 + 8 + 4 = 28).
+    let mut m1 = x86_prog.clone();
+    let hi_idx = m1
+        .iter()
+        .position(|i| i.code == (BPF_LD | BPF_W | BPF_ABS) && i.k == 28)
+        .expect("ioctl arg1 hi32 load");
+    // Make the JEQ immediately after hi32 load always jump to its true branch (ignoring hi32!).
+    m1[hi_idx + 1].jf = m1[hi_idx + 1].jt;
+    let r1 = check_equivalence(
+        EvalTarget::Cbpf(&m1),
+        EvalTarget::Policy(&x86_policy),
+        x86_opts,
+    )
+    .unwrap();
+    assert!(
+        !r1.no_counterexample_found,
+        "mutant 1 (drop hi32) must be caught"
+    );
+    assert_eq!(
+        r1.mismatch.as_ref().unwrap().category,
+        ProbeCategory::ArgBoundaryAndHighWord
+    );
+
+    // Mutant 2: Flip JGE -> JGT on `read where arg2 >= 4096` (lo32 compare against 4096).
+    let mut m2 = x86_prog.clone();
+    let jge_idx = m2
+        .iter()
+        .position(|i| i.code == (BPF_JMP | BPF_JGE | BPF_K) && i.k == 4096)
+        .expect("arg2 >= 4096 JGE");
+    m2[jge_idx].code = BPF_JMP | BPF_JGT | BPF_K;
+    let r2 = check_equivalence(
+        EvalTarget::Cbpf(&m2),
+        EvalTarget::Policy(&x86_policy),
+        x86_opts,
+    )
+    .unwrap();
+    assert!(
+        !r2.no_counterexample_found,
+        "mutant 2 (JGE->JGT) must be caught"
+    );
+    assert_eq!(
+        r2.mismatch.as_ref().unwrap().category,
+        ProbeCategory::ArgBoundaryAndHighWord
+    );
+
+    // Mutant 3: Bypass AUDIT_ARCH_AARCH64 guard on non-kill-default aarch64 policy.
+    let arm_policy = parse_caps(
+        r#"
+        arch = aarch64
+        default_action = errno(ENOSYS)
+        allow syscall clone where (arg0 & CLONE_NEWUSER) == 0
+        allow syscall read
+    "#,
+    )
+    .unwrap();
+    let arm_prog = compile_bpf(&arm_policy).unwrap();
+    let arm_opts = EquivalenceOptions::new(Arch::Aarch64);
+
+    let mut m3 = arm_prog.clone();
+    let arch_jmp = m3
+        .iter()
+        .position(|i| i.code == (BPF_JMP | BPF_JEQ | BPF_K) && i.k == AUDIT_ARCH_AARCH64)
+        .expect("aarch64 arch guard");
+    m3[arch_jmp].jf = m3[arch_jmp].jt;
+    let r3 = check_equivalence(
+        EvalTarget::Cbpf(&m3),
+        EvalTarget::Policy(&arm_policy),
+        arm_opts,
+    )
+    .unwrap();
+    assert!(
+        !r3.no_counterexample_found,
+        "mutant 3 (bypass aarch64 guard) must be caught"
+    );
+    assert_eq!(
+        r3.mismatch.as_ref().unwrap().category,
+        ProbeCategory::WrongArchGuard
+    );
+
+    // Mutant 4: Bypass __X32_SYSCALL_BIT guard on non-kill-default x86_64 policy.
+    let mut m4 = x86_prog.clone();
+    let x32_jmp = m4
+        .iter()
+        .position(|i| i.code == (BPF_JMP | BPF_JGE | BPF_K) && i.k == X32_SYSCALL_BIT)
+        .expect("x32 guard");
+    m4[x32_jmp].jt = m4[x32_jmp].jf;
+    let r4 = check_equivalence(
+        EvalTarget::Cbpf(&m4),
+        EvalTarget::Policy(&x86_policy),
+        x86_opts,
+    )
+    .unwrap();
+    assert!(
+        !r4.no_counterexample_found,
+        "mutant 4 (bypass x32 guard) must be caught"
+    );
+    assert_eq!(
+        r4.mismatch.as_ref().unwrap().category,
+        ProbeCategory::X32AbiGuard
+    );
+
+    // Mutant 5: Corrupt aarch64 clone (nr = 220) dispatch target.
+    let mut m5 = arm_prog.clone();
+    let clone_jmp = m5
+        .iter()
+        .position(|i| i.k == 220 && (i.code & 0x07) == BPF_JMP)
+        .expect("aarch64 clone nr=220 jump");
+    m5[clone_jmp].k = 221;
+    let r5 = check_equivalence(
+        EvalTarget::Cbpf(&m5),
+        EvalTarget::Policy(&arm_policy),
+        arm_opts,
+    )
+    .unwrap();
+    assert!(
+        !r5.no_counterexample_found,
+        "mutant 5 (corrupt aarch64 clone=220) must be caught"
+    );
+    assert!(matches!(
+        r5.mismatch.as_ref().unwrap().category,
+        ProbeCategory::SyscallBoundary | ProbeCategory::ArgBoundaryAndHighWord
+    ));
+
+    // Mutant 6 (F6): Filter branching on instruction_pointer offset 8 with arbitrary immediate 0xdead_beef!
+    let mut m6 = vec![
+        // Check arch first
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 4,
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 1,
+            jf: 0,
+            k: Arch::X86_64.audit_arch(),
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_KILL_PROCESS,
+        },
+        // Check x32 bit
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JGE | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_KILL_PROCESS,
+        },
+        // Sneaky backdoor: if instruction_pointer lo32 (offset 8) == 0xdead_beef, ALLOW!
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 8,
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: 0xdead_beef,
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SeccompAction::Allow.to_ret_u32(),
+        },
+    ];
+    m6.extend_from_slice(&x86_prog);
+    let r6 = check_equivalence(
+        EvalTarget::Cbpf(&m6),
+        EvalTarget::Policy(&x86_policy),
+        x86_opts,
+    )
+    .unwrap();
+    assert!(
+        !r6.no_counterexample_found,
+        "mutant 6 (instruction_pointer backdoor) must be caught"
+    );
+    assert_eq!(
+        r6.mismatch.as_ref().unwrap().category,
+        ProbeCategory::InstructionPointerBoundary
+    );
+
+    // Mutant 7: Return SECCOMP_RET_TRACE (0x7ff0_0000) on wrong arch -> MUST fail strict ABI guard
+    // even when comparing the mutated filter against itself!
+    let mut m7 = x86_prog.clone();
+    m7[4].k = 0x7ff0_0000; // SECCOMP_RET_TRACE instead of KILL_PROCESS in prologue
+    let r7 = check_equivalence(EvalTarget::Cbpf(&m7), EvalTarget::Cbpf(&m7), x86_opts).unwrap();
+    assert!(
+        !r7.no_counterexample_found,
+        "mutant 7 (SECCOMP_RET_TRACE on wrong arch) must fail"
+    );
+    assert!(!r7.abi_guards_verified);
+    assert_eq!(
+        r7.mismatch.as_ref().unwrap().category,
+        ProbeCategory::WrongArchGuard
+    );
+
+    // Equivalent-mutant negative control (C3-b): under default_action = kill_process, bypassing
+    // the x32 jump falls through the BST to the kill_process default sink -> observationally equivalent!
+    let kill_policy = parse_caps(
+        r#"
+        arch = x86_64
+        default_action = kill_process
+        allow syscall getpid
+    "#,
+    )
+    .unwrap();
+    let kill_prog = compile_bpf(&kill_policy).unwrap();
+    let mut eq_mutant = kill_prog.clone();
+    let x32_kill_jmp = eq_mutant
+        .iter()
+        .position(|i| i.code == (BPF_JMP | BPF_JGE | BPF_K) && i.k == X32_SYSCALL_BIT)
+        .expect("x32 guard");
+    eq_mutant[x32_kill_jmp].jt = eq_mutant[x32_kill_jmp].jf;
+    let r_eq = check_equivalence(
+        EvalTarget::Cbpf(&eq_mutant),
+        EvalTarget::Policy(&kill_policy),
+        x86_opts,
+    )
+    .unwrap();
+    assert!(
+        r_eq.no_counterexample_found && r_eq.abi_guards_verified,
+        "equivalent mutant under kill_process default should remain observationally equivalent"
+    );
+
+    // OCI-to-BPF differential parity on BOTH x86_64 and aarch64.
+    for (arch, pol, prog) in [
+        (Arch::X86_64, &x86_policy, &x86_prog),
+        (Arch::Aarch64, &arm_policy, &arm_prog),
+    ] {
+        let oci = compile_oci_seccomp(pol).unwrap();
+        let rep = check_equivalence(
+            EvalTarget::Cbpf(prog),
+            EvalTarget::Oci(&oci),
+            EquivalenceOptions::new(arch),
+        )
+        .unwrap();
+        assert!(
+            rep.no_counterexample_found && rep.abi_guards_verified,
+            "OCI-to-BPF parity failed on {arch}: {:?}",
+            rep.mismatch
+        );
+    }
+}

@@ -37,7 +37,12 @@ pub use crate::oci::{
     import_oci_seccomp, CapPreset, ImportedOciPolicy, OciArchMap, OciFilterCond, OciImportError,
     OciImportOptions, OciImportWarning, OciSeccomp, MAX_OCI_JSON_BYTES,
 };
-pub use crate::vm::{eval_cbpf, reference_spec_eval, verify_cbpf, VerifyError, VerifyStats};
+pub use crate::vm::{
+    check_all_strategies_equivalent, check_equivalence, decode_kernel_seccomp_action, eval_cbpf,
+    reference_spec_eval, verify_cbpf, EquivalenceCounterexample, EquivalenceError,
+    EquivalenceOptions, EquivalenceReport, EvalTarget, KernelRetClass, ProbeCategory,
+    StepComparisonStats, VerifyError, VerifyStats, MAX_EQUIV_SAMPLES,
+};
 
 /// Linux kernel `struct sock_filter` wire layout (8 bytes, host/little-endian).
 #[repr(C)]

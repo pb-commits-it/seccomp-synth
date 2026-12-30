@@ -18,7 +18,11 @@ use seccomp_synth::oci::{
     compile_oci_json, import_oci_json, CapPreset, OciImportOptions, MAX_OCI_JSON_BYTES,
 };
 use seccomp_synth::trace_ingest::{learn_from_trace, LearnOptions};
-use seccomp_synth::BPF_MAXINSNS;
+use seccomp_synth::vm::equiv::{
+    check_all_strategies_equivalent, check_equivalence, strategy_reports_to_json,
+    EquivalenceOptions, EvalTarget, MAX_EQUIV_SAMPLES,
+};
+use seccomp_synth::{CanonicalPolicy, SockFilter, BPF_MAXINSNS};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -154,6 +158,30 @@ enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Differentially test equivalence across .bpf, .caps, and OCI seccomp.json targets.
+    Verify {
+        /// Left-hand target (.bpf, .caps, or OCI .json).
+        lhs: PathBuf,
+        /// Right-hand target (.bpf, .caps, or OCI .json); omit when using --all-strategies.
+        rhs: Option<PathBuf>,
+        /// Target 64-bit Linux architecture (x86_64 or aarch64).
+        #[arg(long, default_value = "x86_64")]
+        arch: Arch,
+        /// Compile lhs policy under BalancedBst, WeightedOptimalBst, and Linear and verify all three.
+        #[arg(long)]
+        all_strategies: bool,
+        /// Number of seeded random probes (max 1_000_000).
+        #[arg(long, default_value_t = 10_000)]
+        samples: usize,
+        /// Deterministic 64-bit PRNG seed (decimal or 0x-prefixed hex).
+        #[arg(long, default_value = "0x5ecc000200000001")]
+        seed: String,
+        /// Output format (text or json).
+        #[arg(long, value_enum, default_value_t = VerifyFormat::Text)]
+        format: VerifyFormat,
+        #[command(flatten)]
+        import_opts: OciImportCliArgs,
+    },
     /// Verify and disassemble a raw sock_filter binary file.
     Disasm {
         /// Path to raw .bpf file.
@@ -189,6 +217,12 @@ impl From<CapPresetArg> for CapPreset {
             CapPresetArg::DockerDefault => Self::DockerDefault,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum VerifyFormat {
+    Text,
+    Json,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -346,6 +380,100 @@ fn run(cli: Cli) -> Result<ExitCode, (u8, String)> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Verify {
+            lhs,
+            rhs,
+            arch,
+            all_strategies,
+            samples,
+            seed,
+            format,
+            import_opts,
+        } => {
+            if samples > MAX_EQUIV_SAMPLES {
+                return Err((
+                    2,
+                    format!("--samples {samples} exceeds maximum {MAX_EQUIV_SAMPLES}"),
+                ));
+            }
+            let seed_val = parse_u64_arg(&seed)?;
+            let opts = EquivalenceOptions {
+                arch,
+                seed: seed_val,
+                random_samples: samples,
+                require_abi_guards: true,
+            };
+
+            if all_strategies {
+                if rhs.is_some() {
+                    return Err((
+                        2,
+                        "cannot pass [rhs] together with --all-strategies".to_string(),
+                    ));
+                }
+                let loaded = load_verify_target(&lhs, arch, &import_opts)?;
+                let policy = match loaded {
+                    LoadedVerifyTarget::Policy(p) => p,
+                    LoadedVerifyTarget::Canonical(c) => c.to_policy_ast(),
+                    LoadedVerifyTarget::Cbpf(_) => {
+                        return Err((
+                            2,
+                            "--all-strategies requires a .caps or OCI .json policy as <lhs>"
+                                .to_string(),
+                        ));
+                    }
+                };
+                let reports = check_all_strategies_equivalent(&policy, opts)
+                    .map_err(|e| (1, e.to_string()))?;
+                let all_ok = reports
+                    .iter()
+                    .all(|(_, r)| r.no_counterexample_found && r.abi_guards_verified);
+                let rendered = match format {
+                    VerifyFormat::Text => {
+                        let mut out = String::new();
+                        for (strat, rep) in &reports {
+                            out.push_str(&format!("[{strat:?}] {}", rep.to_text()));
+                        }
+                        out
+                    }
+                    VerifyFormat::Json => strategy_reports_to_json(policy.arch, &reports)
+                        .map_err(|e| (1, e.to_string()))?,
+                };
+                write_output(None, rendered.as_bytes())?;
+                return Ok(if all_ok {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::from(1)
+                });
+            }
+
+            let rhs_path = rhs.ok_or_else(|| {
+                (
+                    2,
+                    "missing [rhs] target (provide both <lhs> <rhs> or pass --all-strategies)"
+                        .to_string(),
+                )
+            })?;
+            let loaded_lhs = load_verify_target(&lhs, arch, &import_opts)?;
+            let loaded_rhs = load_verify_target(&rhs_path, arch, &import_opts)?;
+            let rep = check_equivalence(
+                loaded_lhs.as_eval_target(),
+                loaded_rhs.as_eval_target(),
+                opts,
+            )
+            .map_err(|e| (1, e.to_string()))?;
+            let passed = rep.no_counterexample_found && rep.abi_guards_verified;
+            let rendered = match format {
+                VerifyFormat::Text => rep.to_text(),
+                VerifyFormat::Json => rep.to_json().map_err(|e| (1, e.to_string()))?,
+            };
+            write_output(None, rendered.as_bytes())?;
+            Ok(if passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
         Cmd::Disasm { bpf } => {
             let bytes = read_bytes_bounded(&bpf, BPF_MAXINSNS * 8)?;
             let insns = decode_raw_bpf(&bytes).map_err(|e| (1, e.to_string()))?;
@@ -362,6 +490,61 @@ fn run(cli: Cli) -> Result<ExitCode, (u8, String)> {
             exec_under_filter(&insns, program, args).map_err(|e| (1, e.to_string()))?;
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+enum LoadedVerifyTarget {
+    Cbpf(Vec<SockFilter>),
+    Policy(PolicyAst),
+    Canonical(CanonicalPolicy),
+}
+
+impl LoadedVerifyTarget {
+    fn as_eval_target(&self) -> EvalTarget<'_> {
+        match self {
+            Self::Cbpf(insns) => EvalTarget::Cbpf(insns),
+            Self::Policy(ast) => EvalTarget::Policy(ast),
+            Self::Canonical(canon) => EvalTarget::Canonical(canon),
+        }
+    }
+}
+
+fn load_verify_target(
+    path: &Path,
+    arch: Arch,
+    import_opts: &OciImportCliArgs,
+) -> Result<LoadedVerifyTarget, (u8, String)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    if ext.as_deref() == Some("bpf") {
+        let bytes = read_bytes_bounded(path, BPF_MAXINSNS * 8)?;
+        let insns = decode_raw_bpf(&bytes).map_err(|e| (1, e.to_string()))?;
+        return Ok(LoadedVerifyTarget::Cbpf(insns));
+    }
+    let max_bytes = MAX_CAPS_BYTES.max(MAX_OCI_JSON_BYTES);
+    let src = read_text_bounded(path, max_bytes)?;
+    let is_json = ext.as_deref() == Some("json") || src.trim_start().starts_with('{');
+    if is_json {
+        let opts = import_opts.to_options(arch, None)?;
+        let imported = import_oci_json(&src, &opts).map_err(|e| (1, e.to_string()))?;
+        emit_oci_import_diagnostics(&imported.effective_caps, &imported.warnings);
+        Ok(LoadedVerifyTarget::Canonical(imported.canonical))
+    } else {
+        let ast = parse_caps(&src).map_err(|e| (1, e.to_string()))?;
+        Ok(LoadedVerifyTarget::Policy(ast))
+    }
+}
+
+fn parse_u64_arg(raw: &str) -> Result<u64, (u8, String)> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16)
+            .map_err(|_| (2, format!("invalid hex integer '{raw}' for --seed")))
+    } else {
+        s.parse::<u64>()
+            .map_err(|_| (2, format!("invalid integer '{raw}' for --seed")))
     }
 }
 

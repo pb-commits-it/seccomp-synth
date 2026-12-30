@@ -6,6 +6,7 @@ mod predicates;
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::arch::{Arch, X32_SYSCALL_BIT};
@@ -21,7 +22,8 @@ use self::bst::{
 use self::emit::RevEmitter;
 
 /// Syscall dispatch strategy used by [`compile_bpf_with_options`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DispatchStrategy {
     /// Weighted Optimal BST when `policy.weights` is non-empty, else Balanced BST.
     #[default]

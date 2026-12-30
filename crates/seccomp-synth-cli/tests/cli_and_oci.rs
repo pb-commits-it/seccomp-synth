@@ -414,3 +414,178 @@ fn cli_import_audit_and_compile_oci_json_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_verify_multi_arch_pass_fail_import_flags_and_invalid_json() {
+    let tmp = std::env::temp_dir().join(format!(
+        "seccomp-synth-verify-cli-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    for arch_str in ["x86_64", "aarch64"] {
+        let caps_path = tmp.join(format!("pol_{arch_str}.caps"));
+        let bpf_path = tmp.join(format!("pol_{arch_str}.bpf"));
+        std::fs::write(
+            &caps_path,
+            format!(
+                "arch = {arch_str}\ndefault_action = errno(ENOSYS)\nallow syscall read\nallow syscall clone where (arg0 & CLONE_NEWUSER) == 0\n"
+            ),
+        )
+        .unwrap();
+
+        let comp = Command::new(cli_bin())
+            .args([
+                "compile",
+                caps_path.to_str().unwrap(),
+                "--format",
+                "raw-bpf",
+                "-o",
+                bpf_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(comp.status.success());
+
+        // Pairwise text verify
+        let ver_txt = Command::new(cli_bin())
+            .args([
+                "verify",
+                caps_path.to_str().unwrap(),
+                bpf_path.to_str().unwrap(),
+                "--arch",
+                arch_str,
+                "--samples",
+                "500",
+                "--seed",
+                "0x1234",
+            ])
+            .output()
+            .unwrap();
+        assert!(ver_txt.status.success(), "verify failed: {:?}", ver_txt);
+        let stdout_txt = String::from_utf8_lossy(&ver_txt.stdout);
+        assert!(
+            stdout_txt.contains("PASS: no counterexample found in")
+                && stdout_txt.contains("ABI guards verified"),
+            "unexpected verify output: {stdout_txt}"
+        );
+
+        // --all-strategies JSON verify
+        let ver_all = Command::new(cli_bin())
+            .args([
+                "verify",
+                caps_path.to_str().unwrap(),
+                "--arch",
+                arch_str,
+                "--all-strategies",
+                "--samples",
+                "250",
+                "--format",
+                "json",
+            ])
+            .output()
+            .unwrap();
+        assert!(ver_all.status.success());
+        let v: serde_json::Value = serde_json::from_slice(&ver_all.stdout).unwrap();
+        assert_eq!(v["all_passed"], true);
+        assert_eq!(v["strategies"].as_array().unwrap().len(), 3);
+    }
+
+    // F5: verify supports --cap-preset / --cap / --kernel-version matching compile!
+    let moby_json_path = tmp.join("moby.json");
+    let moby_bpf_path = tmp.join("moby_admin.bpf");
+    std::fs::write(
+        &moby_json_path,
+        r#"{
+            "defaultAction": "SCMP_ACT_ERRNO",
+            "architectures": ["SCMP_ARCH_X86_64"],
+            "syscalls": [
+                { "names": ["read"], "action": "SCMP_ACT_ALLOW" },
+                { "names": ["mount"], "action": "SCMP_ACT_ALLOW", "includes": { "caps": ["CAP_SYS_ADMIN"] } }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let comp_admin = Command::new(cli_bin())
+        .args([
+            "compile",
+            moby_json_path.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--cap",
+            "CAP_SYS_ADMIN",
+            "--format",
+            "raw-bpf",
+            "-o",
+            moby_bpf_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(comp_admin.status.success());
+
+    // With matching --cap CAP_SYS_ADMIN -> PASS (exit 0)
+    let ver_match = Command::new(cli_bin())
+        .args([
+            "verify",
+            moby_json_path.to_str().unwrap(),
+            moby_bpf_path.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--cap",
+            "CAP_SYS_ADMIN",
+            "--samples",
+            "200",
+        ])
+        .output()
+        .unwrap();
+    assert!(ver_match.status.success());
+
+    // Without --cap CAP_SYS_ADMIN -> FAIL (exit 1, counterexample on mount!)
+    let ver_mismatch = Command::new(cli_bin())
+        .args([
+            "verify",
+            moby_json_path.to_str().unwrap(),
+            moby_bpf_path.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--samples",
+            "200",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ver_mismatch.status.code(), Some(1));
+    let mv: serde_json::Value = serde_json::from_slice(&ver_mismatch.stdout).unwrap();
+    assert_eq!(mv["no_counterexample_found"], false);
+    assert!(mv["mismatch"].is_object());
+
+    // Invalid OCI JSON (args[].index = 6) fails closed with exit 1 (zero panic!).
+    let bad_json_path = tmp.join("bad_idx6.json");
+    std::fs::write(
+        &bad_json_path,
+        r#"{
+            "defaultAction": "SCMP_ACT_ERRNO",
+            "architectures": ["SCMP_ARCH_X86_64"],
+            "syscalls": [{
+                "names": ["read"],
+                "action": "SCMP_ACT_ALLOW",
+                "args": [{ "index": 6, "value": 1, "op": "SCMP_CMP_EQ" }]
+            }]
+        }"#,
+    )
+    .unwrap();
+    let bad_ver = Command::new(cli_bin())
+        .args([
+            "verify",
+            bad_json_path.to_str().unwrap(),
+            moby_bpf_path.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_ver.status.code(), Some(1));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

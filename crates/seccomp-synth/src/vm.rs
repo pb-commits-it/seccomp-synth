@@ -1,5 +1,6 @@
 //! Pure-Rust deterministic classic BPF (cBPF) verifier, interpreter, and spec oracle.
 
+pub mod equiv;
 pub mod opcodes;
 mod verify;
 
@@ -7,6 +8,11 @@ use crate::arch::X32_SYSCALL_BIT;
 use crate::dsl::{DslError, PolicyAst, SECCOMP_RET_KILL_PROCESS};
 use crate::{SeccompData, SockFilter};
 
+pub use self::equiv::{
+    check_all_strategies_equivalent, check_equivalence, decode_kernel_seccomp_action,
+    EquivalenceCounterexample, EquivalenceError, EquivalenceOptions, EquivalenceReport, EvalTarget,
+    KernelRetClass, ProbeCategory, StepComparisonStats, MAX_EQUIV_SAMPLES,
+};
 use self::opcodes::*;
 pub use self::verify::{verify_cbpf, VerifyError, VerifyStats};
 

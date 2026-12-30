@@ -20,6 +20,9 @@ pub const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
 /// Linux `AUDIT_ARCH_I386` (rejected by x86_64 prologue to block `int 0x80` confusion).
 pub const AUDIT_ARCH_I386: u32 = 0x4000_0003;
 
+/// Linux `AUDIT_ARCH_ARM` (32-bit compat ARM, rejected by 64-bit `aarch64` prologue).
+pub const AUDIT_ARCH_ARM: u32 = 0x4000_0028;
+
 /// Linux x86_64 `__X32_SYSCALL_BIT` (bit 30; any `nr >= 0x4000_0000` is rejected on x86_64).
 pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
@@ -61,6 +64,15 @@ impl Arch {
     /// Returns whether this architecture requires the `__X32_SYSCALL_BIT` prologue guard.
     pub const fn has_x32_abi(self) -> bool {
         matches!(self, Self::X86_64)
+    }
+
+    /// Returns foreign and 32-bit compat `AUDIT_ARCH_*` constants that filters targeting
+    /// `self` must unconditionally kill.
+    pub const fn compat_audit_arches(self) -> &'static [u32] {
+        match self {
+            Self::X86_64 => &[AUDIT_ARCH_I386, AUDIT_ARCH_ARM, AUDIT_ARCH_AARCH64],
+            Self::Aarch64 => &[AUDIT_ARCH_ARM, AUDIT_ARCH_I386, AUDIT_ARCH_X86_64],
+        }
     }
 }
 
