@@ -26,16 +26,18 @@ Hand-authoring Linux `seccomp-bpf` filters or copying stock container JSON profi
 | **Canonical Policy IR** | `crates/seccomp-synth/src/ir.rs` | Semantics-preserving NNF normalizer (`CanonicalPolicy`): De Morgan negation pushdown, exact 64-bit `0`/`u64::MAX` & bitmask folding, syntactic complement reduction, fixpoint adjacent same-action coalescing (capped at `512` nodes), and trailing default-action elimination |
 | **64-bit Static Auditor** | `crates/seccomp-synth/src/audit.rs` | Sound `u64` interval `[lo, hi]` + known-bits (`tnum`) reduced domain with 64-bit disjoint cube subtraction and convex-hull over-approximation above `512` cubes: enforces `16` static audit rules (`SSA001`–`SSA016`) covering dead (`SSA001`) and shadowed (`SSA002`) rules, `13` kernel-escape vector classes (`SSA003`–`SSA015`), and fail-closed work-budget exhaustion (`SSA016`, `High` severity at `1,000,000` cube ops) with text, JSON, and SARIF v2.1.0 output |
 | **BST cBPF Codegen & VM** | `crates/seccomp-synth/src/codegen.rs`, `crates/seccomp-synth/src/vm.rs` | Hardwired `AUDIT_ARCH` prologue (plus `__X32_SYSCALL_BIT` guard on `x86_64`; `aarch64` checks `AUDIT_ARCH_AARCH64` only) -> `SECCOMP_RET_KILL_PROCESS`, interval-coalescing balanced BST + call-frequency weighted Optimal BST DP, exact 64-bit `(hi32, lo32)` predicates, reverse-order DAG emission with automatic `>255` `BPF_JA` trampolines, strict `BPF_MAXINSNS = 4096` verifier + pure-Rust cBPF interpreter |
-| **Emitters & Live Runner** | `crates/seccomp-synth/src/format.rs`, `crates/seccomp-synth/src/oci.rs`, `crates/seccomp-synth/src/linux_exec.rs` | Raw 8-byte LE `.bpf`, standalone C header, annotated disassembler, **fail-closed** OCI `LinuxSeccomp` JSON (exits `2` rather than silently approximating unrepresentable predicates), and Linux `PR_SET_NO_NEW_PRIVS` + `SECCOMP_SET_MODE_FILTER` `exec` |
+| **Bidirectional OCI Importer & Emitters** | `crates/seccomp-synth/src/oci.rs`, `crates/seccomp-synth/src/oci/import.rs`, `crates/seccomp-synth/src/format.rs`, `crates/seccomp-synth/src/linux_exec.rs` | Fail-closed Docker/Moby & OCI `LinuxSeccomp` (`seccomp.json`) importer implementing a 6-step `runc`/`libseccomp` precedence pass (`archMap`, `"args": null`, omitted `valueTwo`, legacy `name`, Moby `includes`/`excludes` with `--cap-preset`/`--cap`/`--kernel-version`, `SCMP_ACT_KILL -> KillThread`, zero-panic `index >= 6`), plus raw LE `.bpf`, standalone C header, annotated disassembler, fail-closed OCI JSON export (exits `2` on unrepresentable predicates), and Linux `exec` |
 
 ## Quickstart
 
 ```bash
-# 1. Learn a hardened .caps draft from a real strace -f log
+# 1. Learn a hardened .caps draft from a real strace -f log, or import an existing Docker/OCI seccomp.json
 seccomp-synth learn app.strace --arch x86_64 --name worker -o worker.caps
+seccomp-synth import seccomp.json --arch x86_64 --cap-preset docker-default --canonical -o docker.caps
 
-# 2. Audit across all 16 rules (SSA001-SSA016, SARIF v2.1.0)
+# 2. Audit a .caps manifest or OCI seccomp.json directly across all 16 rules (SSA001-SSA016, SARIF v2.1.0)
 seccomp-synth audit worker.caps --format sarif --deny-warnings
+seccomp-synth audit seccomp.json --arch x86_64 --cap-preset docker-default --format sarif
 
 # 3. Compile to verified raw cBPF (optionally via --canonical IR), C header, or fail-closed OCI seccomp.json
 seccomp-synth compile worker.caps --canonical --format raw-bpf  -o worker.bpf
@@ -67,6 +69,12 @@ policy "http-worker" {
 ```
 
 `base_runtime` and `threads` expand to W^X `mmap`/`mprotect` (`(arg2 & PROT_WRITE) == 0 || (arg2 & PROT_EXEC) == 0`), `errno(ENOSYS) syscall clone3`, and `allow syscall clone where (arg0 & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET)) == 0`.
+
+### OCI `seccomp.json` Import Notes, Asymmetries & Divergences
+
+- **Compat-ABI surface (unaudited):** Compat sub-architectures (`SCMP_ARCH_X86`, `SCMP_ARCH_X32`, `SCMP_ARCH_ARM`) are stripped with a warning (or rejected under `--strict-arch`). Their compat-ABI surface (for example i386 `socketcall`/`ipc` multiplexers) is unaudited and blocked by the 64-bit cBPF `AUDIT_ARCH` + `__X32_SYSCALL_BIT` prologue.
+- **Documented asymmetries:** (1) Linux 6.8 UAPI syscall tables stop at `nr 461`, so permissive OCI rules naming newer syscalls (`> 461`) are skipped with a warning; (2) `.caps` keyword `kill` maps to `KillProcess`, whereas OCI `SCMP_ACT_KILL` maps to `KillThread` (matching the OCI Runtime Spec & `libseccomp`); (3) audit findings on imported OCI JSON profiles report `line: None`.
+- **Fail-closed / harmless divergences from `runc`/Moby/`libseccomp`:** (1) non-empty `architectures`/`archMap` that omit the target arch fail closed with `ArchNotCovered` (empty lists still default to native arch like `runc`); (2) legacy `name` + `names` and `architectures` + `archMap` are merged harmlessly rather than rejected; (3) non-zero `valueTwo` on non-`SCMP_CMP_MASKED_EQ` comparisons is rejected fail-closed.
 
 ## Measured Results
 

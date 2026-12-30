@@ -301,3 +301,116 @@ fn compile_canonical_flag_reduces_redundant_insns_and_keeps_v01_oci_golden_ident
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_import_audit_and_compile_oci_json_end_to_end() {
+    let tmp =
+        std::env::temp_dir().join(format!("seccomp-synth-oci-cli-test-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let oci_path = tmp.join("profile.json");
+    let oci_json = r#"{
+        "defaultAction": "SCMP_ACT_ERRNO",
+        "defaultErrnoRet": 1,
+        "archMap": [
+            { "architecture": "SCMP_ARCH_X86_64", "subArchitectures": ["SCMP_ARCH_X86", "SCMP_ARCH_X32"] }
+        ],
+        "syscalls": [
+            { "names": ["read", "write", "exit_group"], "action": "SCMP_ACT_ALLOW", "args": null },
+            { "names": ["ioctl"], "action": "SCMP_ACT_ALLOW" },
+            { "names": ["mount"], "action": "SCMP_ACT_ALLOW", "includes": { "caps": ["CAP_SYS_ADMIN"] } }
+        ]
+    }"#;
+    std::fs::write(&oci_path, oci_json).unwrap();
+
+    // 1. import -> .caps
+    let caps_out = tmp.join("imported.caps");
+    let imp = Command::new(cli_bin())
+        .args([
+            "import",
+            oci_path.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--name",
+            "docker-sample",
+            "--canonical",
+            "-o",
+            caps_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run import");
+    assert!(imp.status.success(), "import failed: {:?}", imp);
+    let imp_stderr = String::from_utf8_lossy(&imp.stderr);
+    assert!(imp_stderr.contains("effective_caps=[]"));
+    assert!(imp_stderr.contains("SCMP_ARCH_X32"));
+    let imported_text = std::fs::read_to_string(&caps_out).unwrap();
+    assert!(parse_caps(&imported_text).is_ok());
+
+    // 2. audit directly on profile.json catches SSA013 (unfiltered ioctl) and exits 1!
+    let aud = Command::new(cli_bin())
+        .args([
+            "audit",
+            oci_path.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run audit on json");
+    assert_eq!(aud.status.code(), Some(1));
+    let report_json: serde_json::Value = serde_json::from_slice(&aud.stdout).unwrap();
+    let findings = report_json["findings"].as_array().unwrap();
+    assert!(findings.iter().any(|f| f["rule_id"] == "SSA013"));
+    // Unprivileged preset excludes mount -> no SSA006!
+    assert!(!findings.iter().any(|f| f["rule_id"] == "SSA006"));
+
+    // With --cap CAP_SYS_ADMIN, mount is included -> SSA006 fires!
+    let aud_admin = Command::new(cli_bin())
+        .args([
+            "audit",
+            oci_path.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--cap",
+            "CAP_SYS_ADMIN",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run audit with CAP_SYS_ADMIN");
+    assert_eq!(aud_admin.status.code(), Some(1));
+    let admin_json: serde_json::Value = serde_json::from_slice(&aud_admin.stdout).unwrap();
+    assert!(admin_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule_id"] == "SSA006"));
+
+    // 3. compile directly on profile.json -> verified raw cBPF!
+    let bpf_out = tmp.join("from_oci.bpf");
+    let comp = Command::new(cli_bin())
+        .args([
+            "compile",
+            oci_path.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--format",
+            "raw-bpf",
+            "-o",
+            bpf_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run compile on json");
+    assert!(comp.status.success(), "compile json failed: {:?}", comp);
+    let insns = decode_raw_bpf(&std::fs::read(&bpf_out).unwrap()).unwrap();
+    let read_probe = SeccompData {
+        nr: 0,
+        arch: Arch::X86_64.audit_arch(),
+        instruction_pointer: 0,
+        args: [0; 6],
+    };
+    assert_eq!(eval_cbpf(&insns, &read_probe).unwrap(), 0x7fff_0000);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

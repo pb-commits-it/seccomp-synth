@@ -32,7 +32,11 @@ pub use crate::ir::{
     normalize_policy, CanonicalExpr, CanonicalPolicy, CanonicalRule, MAX_CANONICAL_RULE_EXPR_NODES,
 };
 pub use crate::linux_exec::{exec_under_filter, install_seccomp_filter, ExecError};
-pub use crate::oci::{compile_oci_json, compile_oci_seccomp, OciSeccomp};
+pub use crate::oci::{
+    compile_oci_json, compile_oci_seccomp, eval_oci_seccomp_checked, import_oci_json,
+    import_oci_seccomp, CapPreset, ImportedOciPolicy, OciArchMap, OciFilterCond, OciImportError,
+    OciImportOptions, OciImportWarning, OciSeccomp, MAX_OCI_JSON_BYTES,
+};
 pub use crate::vm::{eval_cbpf, reference_spec_eval, verify_cbpf, VerifyError, VerifyStats};
 
 /// Linux kernel `struct sock_filter` wire layout (8 bytes, host/little-endian).

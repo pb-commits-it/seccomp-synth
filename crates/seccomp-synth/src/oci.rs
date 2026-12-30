@@ -1,15 +1,69 @@
-//! Fail-closed OCI `LinuxSeccomp` JSON emitter (`runc`/`crun`/Docker/Podman compatible).
+//! Fail-closed bidirectional OCI `LinuxSeccomp` JSON emitter & importer
+//! (`runc`/`crun`/Docker/Podman compatible).
+
+mod import;
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::arch::{syscall_name, Arch, X32_SYSCALL_BIT};
+use crate::arch::{syscall_name, Arch};
 use crate::codegen::CompileError;
 use crate::dsl::{ArgExpr, CmpOp, PolicyAst, PolicyRule, SeccompAction, SECCOMP_RET_KILL_PROCESS};
 use crate::SeccompData;
 
+pub use self::import::{
+    import_oci_json, import_oci_seccomp, CapPreset, ImportedOciPolicy, OciImportError,
+    OciImportOptions, OciImportWarning, MAX_OCI_JSON_BYTES,
+};
+
 const MAX_OCI_DNF_CLAUSES: usize = 64;
+
+pub(super) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Docker/Moby `archMap[]` entry pairing a 64-bit architecture with optional compat sub-arches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OciArchMap {
+    /// Primary OCI architecture token (e.g. `"SCMP_ARCH_X86_64"`).
+    pub architecture: String,
+    /// Optional compatibility sub-architectures (e.g. `"SCMP_ARCH_X86"`, `"SCMP_ARCH_X32"`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub sub_architectures: Vec<String>,
+}
+
+/// Docker/Moby `includes` / `excludes` conditional rule predicate.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OciFilterCond {
+    /// Required/excluded Linux capabilities (e.g. `"CAP_SYS_ADMIN"`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub caps: Vec<String>,
+    /// Target architecture short names or `SCMP_ARCH_*` tokens (e.g. `"amd64"`, `"arm64"`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub arches: Vec<String>,
+    /// Minimum Linux kernel version (`"<major>.<minor>"`, e.g. `"5.3"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_kernel: Option<String>,
+}
 
 /// OCI Runtime Specification `LinuxSeccomp` profile (`seccomp.json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,11 +72,37 @@ pub struct OciSeccomp {
     /// Default seccomp action (`SCMP_ACT_*`).
     pub default_action: String,
     /// Optional default errno return code when `defaultAction == "SCMP_ACT_ERRNO"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_errno_ret: Option<u16>,
-    /// Allowed architectures (strictly excludes `SCMP_ARCH_X32` and `SCMP_ARCH_X86`).
+    /// Allowed architectures (strictly excludes `SCMP_ARCH_X32` and `SCMP_ARCH_X86` on export).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub architectures: Vec<String>,
+    /// Optional Docker/Moby `archMap[]` entries.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub arch_map: Vec<OciArchMap>,
+    /// Optional `SECCOMP_FILTER_FLAG_*` flags.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub flags: Vec<String>,
+    /// Optional user-space notification listener socket path (rejected fail-closed on import).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_path: Option<String>,
+    /// Optional user-space notification metadata (rejected fail-closed on import).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_metadata: Option<String>,
     /// Syscall rule entries.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub syscalls: Vec<OciSyscallRule>,
 }
 
@@ -31,15 +111,36 @@ pub struct OciSeccomp {
 #[serde(rename_all = "camelCase")]
 pub struct OciSyscallRule {
     /// Syscall names matched by this rule.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub names: Vec<String>,
+    /// Optional legacy single-syscall name field (Docker/Moby compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Action taken on match (`SCMP_ACT_*`).
     pub action: String,
     /// Optional errno return code when `action == "SCMP_ACT_ERRNO"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub errno_ret: Option<u16>,
-    /// Conjunction of argument comparisons (strictly distinct `index` values).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Conjunction of argument comparisons (strictly distinct `index` values; accepts JSON `null`).
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub args: Vec<OciArgCmp>,
+    /// Optional human-readable comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// Optional Docker/Moby `includes` condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub includes: Option<OciFilterCond>,
+    /// Optional Docker/Moby `excludes` condition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excludes: Option<OciFilterCond>,
 }
 
 /// Single OCI `scmp_arg_cmp` predicate.
@@ -51,6 +152,7 @@ pub struct OciArgCmp {
     /// First operand (or bitmask for `SCMP_CMP_MASKED_EQ`).
     pub value: u64,
     /// Second operand (expected masked value for `SCMP_CMP_MASKED_EQ`, else `0`).
+    #[serde(default)]
     pub value_two: u64,
     /// OCI comparison operator (`SCMP_CMP_*`).
     pub op: String,
@@ -110,9 +212,13 @@ pub fn compile_oci_seccomp(policy: &PolicyAst) -> Result<OciSeccomp, CompileErro
             for clause in clauses {
                 predicated_rules.push(OciSyscallRule {
                     names: vec![name.to_string()],
+                    name: None,
                     action: act_str.clone(),
                     errno_ret,
                     args: clause,
+                    comment: None,
+                    includes: None,
+                    excludes: None,
                 });
             }
         }
@@ -124,9 +230,13 @@ pub fn compile_oci_seccomp(policy: &PolicyAst) -> Result<OciSeccomp, CompileErro
         names.dedup();
         syscalls.push(OciSyscallRule {
             names,
+            name: None,
             action,
             errno_ret,
             args: Vec::new(),
+            comment: None,
+            includes: None,
+            excludes: None,
         });
     }
     syscalls.extend(predicated_rules);
@@ -135,6 +245,10 @@ pub fn compile_oci_seccomp(policy: &PolicyAst) -> Result<OciSeccomp, CompileErro
         default_action,
         default_errno_ret,
         architectures: vec![policy.arch.oci_arch().to_string()],
+        arch_map: Vec::new(),
+        flags: Vec::new(),
+        listener_path: None,
+        listener_metadata: None,
         syscalls,
     })
 }
@@ -147,25 +261,33 @@ pub fn compile_oci_json(policy: &PolicyAst) -> Result<String, CompileError> {
     })
 }
 
-/// Reference evaluator for an [`OciSeccomp`] profile (used to verify lossless lowering).
+/// Checked reference evaluator for an [`OciSeccomp`] profile using the exact 6-step
+/// `runc`/`libseccomp` resolution pass.
+///
+/// Preferred over [`eval_oci_seccomp`] for all assurance, auditing, and differential testing
+/// callers because invalid or ambiguous profiles return `Err(OciImportError)` rather than
+/// silently returning `SECCOMP_RET_KILL_PROCESS`.
+pub fn eval_oci_seccomp_checked(
+    oci: &OciSeccomp,
+    options: &OciImportOptions,
+    data: &SeccompData,
+) -> Result<u32, OciImportError> {
+    let imported = import_oci_seccomp(oci, options)?;
+    Ok(imported.canonical.eval(data))
+}
+
+/// Legacy reference evaluator for an [`OciSeccomp`] profile (delegates to
+/// [`eval_oci_seccomp_checked`] with default [`OciImportOptions::new`]).
+///
+/// # Assurance Warning
+/// On profiles rejected by [`import_oci_seccomp`] (for example, `args[].index >= 6`, unsupported
+/// `SCMP_ACT_NOTIFY`, or ambiguous precedence), this function fails closed by returning
+/// [`SECCOMP_RET_KILL_PROCESS`] for every input without panicking. While fail-closed for
+/// enforcement, an assurance caller could misread that as "everything blocked". Prefer
+/// [`eval_oci_seccomp_checked`] whenever validation errors must be surfaced explicitly.
 pub fn eval_oci_seccomp(oci: &OciSeccomp, arch: Arch, data: &SeccompData) -> u32 {
-    if data.arch != arch.audit_arch() || !oci.architectures.iter().any(|a| a == arch.oci_arch()) {
-        return SECCOMP_RET_KILL_PROCESS;
-    }
-    let nr = data.nr as u32;
-    if arch.has_x32_abi() && nr >= X32_SYSCALL_BIT {
-        return SECCOMP_RET_KILL_PROCESS;
-    }
-    if let Some(name) = syscall_name(arch, nr) {
-        for rule in &oci.syscalls {
-            if rule.names.iter().any(|n| n == name)
-                && rule.args.iter().all(|c| eval_oci_cmp(c, &data.args))
-            {
-                return oci_action_to_ret(&rule.action, rule.errno_ret);
-            }
-        }
-    }
-    oci_action_to_ret(&oci.default_action, oci.default_errno_ret)
+    eval_oci_seccomp_checked(oci, &OciImportOptions::new(arch), data)
+        .unwrap_or(SECCOMP_RET_KILL_PROCESS)
 }
 
 fn lower_dnf(expr: &ArgExpr, neg: bool) -> Result<Vec<Vec<OciArgCmp>>, CompileError> {
@@ -289,17 +411,6 @@ fn oci_action(action: SeccompAction) -> (String, Option<u16>) {
     }
 }
 
-fn oci_action_to_ret(act: &str, errno_ret: Option<u16>) -> u32 {
-    match act {
-        "SCMP_ACT_ALLOW" => SeccompAction::Allow.to_ret_u32(),
-        "SCMP_ACT_ERRNO" => SeccompAction::Errno(errno_ret.unwrap_or(1)).to_ret_u32(),
-        "SCMP_ACT_TRAP" => SeccompAction::Trap.to_ret_u32(),
-        "SCMP_ACT_KILL_THREAD" => SeccompAction::KillThread.to_ret_u32(),
-        "SCMP_ACT_LOG" => SeccompAction::Log.to_ret_u32(),
-        _ => SeccompAction::KillProcess.to_ret_u32(),
-    }
-}
-
 const fn invert_op(op: CmpOp) -> CmpOp {
     match op {
         CmpOp::Eq => CmpOp::Ne,
@@ -319,19 +430,5 @@ const fn oci_cmp_op(op: CmpOp) -> &'static str {
         CmpOp::Le => "SCMP_CMP_LE",
         CmpOp::Gt => "SCMP_CMP_GT",
         CmpOp::Ge => "SCMP_CMP_GE",
-    }
-}
-
-fn eval_oci_cmp(c: &OciArgCmp, args: &[u64; 6]) -> bool {
-    let v = args[c.index as usize];
-    match c.op.as_str() {
-        "SCMP_CMP_EQ" => v == c.value,
-        "SCMP_CMP_NE" => v != c.value,
-        "SCMP_CMP_LT" => v < c.value,
-        "SCMP_CMP_LE" => v <= c.value,
-        "SCMP_CMP_GT" => v > c.value,
-        "SCMP_CMP_GE" => v >= c.value,
-        "SCMP_CMP_MASKED_EQ" => (v & c.value) == c.value_two,
-        _ => false,
     }
 }

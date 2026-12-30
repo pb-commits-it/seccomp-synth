@@ -1,7 +1,7 @@
 //! Static 64-bit interval/bitmask dead-rule prover and 16-rule kernel-escape auditor (`SSA001`–`SSA016`).
 
 pub mod domain;
-mod expr;
+pub(crate) mod expr;
 mod rules;
 mod sarif;
 
