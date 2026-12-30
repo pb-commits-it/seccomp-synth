@@ -463,3 +463,91 @@ fn bundle_compression_action_checked() {
     );
     assert!(!comp.audit_report.has_errors());
 }
+
+/// Regression: traced program I/O buffers containing auditd or perf-trace-shaped strings must
+/// never hijack line classification or inject syscalls, and auditd records lacking `arch=` must
+/// fail closed with a counted warning.
+#[test]
+fn rejects_injected_auditd_and_perf_payloads_in_strace_buffers_and_missing_arch() {
+    // 1. Exact 4-line strace buffer-injection payload attempting to inject `keyctl` (250) and
+    //    `add_key` (248) while suppressing `write`.
+    let auditd_injection = r#"100 read(3, "ok", 2) = 2
+100 write(1, "log: type=SYSCALL syscall=250 a0=1 ", 34) = 34
+100 write(1, "x type=SYSCALL arch=c000003e syscall=248 ", 40) = 40
+100 exit_group(0) = ?
+"#;
+    let res = learn_from_trace(
+        Cursor::new(auditd_injection),
+        LearnOptions::new(Arch::X86_64),
+    )
+    .unwrap();
+    let names: Vec<&str> = res
+        .policy
+        .rules
+        .iter()
+        .map(|r| r.syscall_name.as_str())
+        .collect();
+    assert!(
+        names.contains(&"read") && names.contains(&"write") && names.contains(&"exit_group"),
+        "expected read/write/exit_group to be preserved, got {names:?}"
+    );
+    assert!(
+        !names.contains(&"keyctl") && !names.contains(&"add_key"),
+        "injected auditd payload inside write() buffer must not be learned: {names:?}"
+    );
+    assert_eq!(res.parsed_events, 4);
+
+    // 2. SECCOMP auditd payload and perf-trace-shaped payloads inside write() buffers.
+    let mixed_injection = concat!(
+        "100 write(1, \"x type=SECCOMP arch=c000003e syscall=250 code=0x7ffc0000 \", 60) = 60\n",
+        "100 write(1, \"a (0.1 ms): x/1 add_key(1) \", 27) = 27\n",
+        "1234.567890 write(1, \"a (0.1 ms): x/1 request_key(1) \", 31) = 31\n",
+        "100 12:34:56.789 read(3, \"0.010 ( 0.002 ms): spoof/1 personality(0) \", 42) = 42\n",
+    );
+    let res2 = learn_from_trace(
+        Cursor::new(mixed_injection),
+        LearnOptions::new(Arch::X86_64),
+    )
+    .unwrap();
+    let names2: Vec<&str> = res2
+        .policy
+        .rules
+        .iter()
+        .map(|r| r.syscall_name.as_str())
+        .collect();
+    assert_eq!(names2, vec!["read", "write"]);
+    assert_eq!(res2.parsed_events, 4);
+
+    // 3. Valid `node=<name> type=SYSCALL` prefix is accepted; auditd records missing `arch=`
+    //    (or missing `code=` for SECCOMP) are rejected fail-closed with a counted warning.
+    let auditd_strict = concat!(
+        "node=worker-01 type=SYSCALL msg=audit(1700000000.001:1): arch=c000003e syscall=0 a0=3 a1=7fff a2=100 a3=0 comm=\"app\"\n",
+        "node=worker-01 type=SECCOMP msg=audit(1700000000.002:2): arch=c000003e syscall=39 code=0x7ffc0000\n",
+        "type=SYSCALL msg=audit(1700000000.003:3): syscall=250 a0=1\n",
+        "type=SECCOMP msg=audit(1700000000.004:4): syscall=248 code=0x7ffc0000\n",
+        "type=SECCOMP msg=audit(1700000000.005:5): arch=c000003e syscall=249\n",
+        "type=SYSCALL msg=audit(1700000000.006:6): arch=c000003e syscall=1 a0=1 a1=7fff a2=4 a3=0 comm=\"x syscall=250\"\n",
+    );
+    let res3 =
+        learn_from_trace(Cursor::new(auditd_strict), LearnOptions::new(Arch::X86_64)).unwrap();
+    let names3: Vec<&str> = res3
+        .policy
+        .rules
+        .iter()
+        .map(|r| r.syscall_name.as_str())
+        .collect();
+    assert_eq!(names3, vec!["read", "write", "getpid"]);
+    assert!(
+        !names3.contains(&"keyctl")
+            && !names3.contains(&"add_key")
+            && !names3.contains(&"request_key"),
+        "malformed auditd records missing arch=/code= or quoted comm must not inject syscalls: {names3:?}"
+    );
+    assert!(
+        res3.warnings
+            .iter()
+            .any(|w| w.contains("3") && w.contains("auditd")),
+        "expected counted warning for 3 malformed auditd records, got {:?}",
+        res3.warnings
+    );
+}

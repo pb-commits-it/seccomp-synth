@@ -223,6 +223,7 @@ struct TraceState {
     socket_unparsed: bool,
     socket_overflow: bool,
     auditd_wrong_arch_skipped: usize,
+    auditd_malformed_skipped: usize,
     auditd_non_log_seccomp_skipped: usize,
 }
 
@@ -353,13 +354,12 @@ fn ingest_single_stream<R: BufRead>(
             continue;
         }
 
-        // Check Linux auditd records (`type=SYSCALL` / `type=SECCOMP`) first.
-        if trimmed.starts_with("type=SYSCALL ") || trimmed.contains(" type=SYSCALL ") {
-            ingest_auditd_syscall(arch, trimmed, state);
-            continue;
-        }
-        if trimmed.starts_with("type=SECCOMP ") || trimmed.contains(" type=SECCOMP ") {
-            ingest_auditd_seccomp(arch, trimmed, state);
+        // Check Linux auditd records strictly anchored to line start (with optional `node=<host>`).
+        if let Some((kind, audit_body)) = match_auditd_record(trimmed) {
+            match kind {
+                AuditdRecordKind::Syscall => ingest_auditd_syscall(arch, audit_body, state),
+                AuditdRecordKind::Seccomp => ingest_auditd_seccomp(arch, audit_body, state),
+            }
             continue;
         }
 
@@ -405,6 +405,77 @@ fn ingest_single_stream<R: BufRead>(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuditdRecordKind {
+    Syscall,
+    Seccomp,
+}
+
+/// Recognizes Linux `auditd` `type=SYSCALL` / `type=SECCOMP` lines strictly anchored at line
+/// start, optionally preceded by a single `node=<host> ` prefix. Never matches substrings inside
+/// traced program buffers.
+fn match_auditd_record(trimmed: &str) -> Option<(AuditdRecordKind, &str)> {
+    let rest = if let Some(after_node) = trimmed.strip_prefix("node=") {
+        let (node_name, tail) = after_node.split_once(char::is_whitespace)?;
+        if node_name.is_empty()
+            || !node_name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+        {
+            return None;
+        }
+        tail.trim_start()
+    } else {
+        trimmed
+    };
+
+    if rest.starts_with("type=SYSCALL ") {
+        Some((AuditdRecordKind::Syscall, rest))
+    } else if rest.starts_with("type=SECCOMP ") {
+        Some((AuditdRecordKind::Seccomp, rest))
+    } else {
+        None
+    }
+}
+
+/// Splits an `auditd` record on ASCII whitespace outside double-quoted values so fields like
+/// `comm="foo syscall=250"` stay single tokens and cannot spoof `syscall=` / `arch=` / `code=`.
+fn split_auditd_tokens(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_quotes = false;
+        let mut esc = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_quotes {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+            } else if b == b'"' {
+                in_quotes = true;
+            } else if b.is_ascii_whitespace() {
+                break;
+            }
+            i += 1;
+        }
+        out.push(&line[start..i]);
+    }
+    out
+}
+
 fn ingest_auditd_syscall(arch: Arch, line: &str, state: &mut TraceState) {
     let mut rec_arch: Option<u32> = None;
     let mut rec_nr: Option<u32> = None;
@@ -413,31 +484,42 @@ fn ingest_auditd_syscall(arch: Arch, line: &str, state: &mut TraceState) {
     let mut a2: Option<u64> = None;
     let mut a3: Option<u64> = None;
 
-    for tok in line.split_whitespace() {
+    for tok in split_auditd_tokens(line) {
         if let Some(val) = tok.strip_prefix("arch=") {
-            rec_arch = parse_hex_u32(val);
+            if rec_arch.is_none() {
+                rec_arch = parse_hex_u32(val);
+            }
         } else if let Some(val) = tok.strip_prefix("syscall=") {
-            rec_nr = val.parse::<u32>().ok();
+            if rec_nr.is_none() {
+                rec_nr = val.parse::<u32>().ok();
+            }
         } else if let Some(val) = tok.strip_prefix("a0=") {
-            a0 = parse_hex_u64(val);
+            if a0.is_none() {
+                a0 = parse_hex_u64(val);
+            }
         } else if let Some(val) = tok.strip_prefix("a1=") {
-            a1 = parse_hex_u64(val);
+            if a1.is_none() {
+                a1 = parse_hex_u64(val);
+            }
         } else if let Some(val) = tok.strip_prefix("a2=") {
-            a2 = parse_hex_u64(val);
+            if a2.is_none() {
+                a2 = parse_hex_u64(val);
+            }
         } else if let Some(val) = tok.strip_prefix("a3=") {
-            a3 = parse_hex_u64(val);
+            if a3.is_none() {
+                a3 = parse_hex_u64(val);
+            }
         }
     }
     let _ = a3; // Linux audit_log_exit emits only a0..a3 (never a4/a5).
 
-    let Some(nr) = rec_nr else {
+    let (Some(ra), Some(nr)) = (rec_arch, rec_nr) else {
+        state.auditd_malformed_skipped += 1;
         return;
     };
-    if let Some(ra) = rec_arch {
-        if ra != arch.audit_arch() {
-            state.auditd_wrong_arch_skipped += 1;
-            return;
-        }
+    if ra != arch.audit_arch() {
+        state.auditd_wrong_arch_skipped += 1;
+        return;
     }
     let Some(name) = syscall_name(arch, nr) else {
         state.unknown.insert(format!("nr_{nr}"));
@@ -452,27 +534,32 @@ fn ingest_auditd_seccomp(arch: Arch, line: &str, state: &mut TraceState) {
     let mut rec_nr: Option<u32> = None;
     let mut rec_code: Option<u32> = None;
 
-    for tok in line.split_whitespace() {
+    for tok in split_auditd_tokens(line) {
         if let Some(val) = tok.strip_prefix("arch=") {
-            rec_arch = parse_hex_u32(val);
+            if rec_arch.is_none() {
+                rec_arch = parse_hex_u32(val);
+            }
         } else if let Some(val) = tok.strip_prefix("syscall=") {
-            rec_nr = val.parse::<u32>().ok();
+            if rec_nr.is_none() {
+                rec_nr = val.parse::<u32>().ok();
+            }
         } else if let Some(val) = tok.strip_prefix("code=") {
-            rec_code = parse_hex_u32(val);
+            if rec_code.is_none() {
+                rec_code = parse_hex_u32(val);
+            }
         }
     }
 
-    let Some(nr) = rec_nr else {
+    let (Some(ra), Some(nr), Some(code)) = (rec_arch, rec_nr, rec_code) else {
+        state.auditd_malformed_skipped += 1;
         return;
     };
-    if let Some(ra) = rec_arch {
-        if ra != arch.audit_arch() {
-            state.auditd_wrong_arch_skipped += 1;
-            return;
-        }
+    if ra != arch.audit_arch() {
+        state.auditd_wrong_arch_skipped += 1;
+        return;
     }
-    // Fail-closed C5-b: learn ONLY from SECCOMP_RET_LOG (0x7ffc0000); ignore blocked KILL/ERRNO/TRAP!
-    if rec_code != Some(SECCOMP_RET_LOG) {
+    // Fail closed: learn ONLY from SECCOMP_RET_LOG (0x7ffc0000); ignore blocked KILL/ERRNO/TRAP.
+    if code != SECCOMP_RET_LOG {
         state.auditd_non_log_seccomp_skipped += 1;
         return;
     }
@@ -480,7 +567,7 @@ fn ingest_auditd_seccomp(arch: Arch, line: &str, state: &mut TraceState) {
         state.unknown.insert(format!("nr_{nr}"));
         return;
     };
-    // C5-a: type=SECCOMP carries zero register args -> pass None for a0..a2 so ioctl/prctl/socket fail closed!
+    // type=SECCOMP carries zero register args -> pass None for a0..a2 so ioctl/prctl/socket fail closed.
     state.record_numeric_args(arch, name, None, None, None);
     state.parsed_events += 1;
 }
@@ -539,6 +626,12 @@ fn synthesize_policy(options: &LearnOptions, state: &TraceState) -> (PolicyAst, 
         warnings.push(format!(
             "skipped {} auditd record(s) with non-matching AUDIT_ARCH (expected {})",
             state.auditd_wrong_arch_skipped, options.arch
+        ));
+    }
+    if state.auditd_malformed_skipped > 0 {
+        warnings.push(format!(
+            "skipped {} malformed auditd record(s) missing required arch=/syscall=/code= fields",
+            state.auditd_malformed_skipped
         ));
     }
     if state.auditd_non_log_seccomp_skipped > 0 {
@@ -907,19 +1000,9 @@ fn strip_pid_and_timestamp(s: &str) -> (u32, &str) {
     let mut rest = s;
     let mut pid = 0u32;
 
-    // `perf trace` format: `0.000 ( 0.012 ms): comm/9001 openat(...) = 3`
-    if let Some(colon_idx) = rest.find("): ") {
-        let prefix = &rest[..colon_idx];
-        if prefix.contains('(') && prefix.contains("ms") {
-            let after_colon = rest[colon_idx + 3..].trim_start();
-            if let Some((comm_pid, call)) = after_colon.split_once(char::is_whitespace) {
-                if let Some((_, pid_s)) = comm_pid.rsplit_once('/') {
-                    if let Ok(p) = pid_s.parse::<u32>() {
-                        return (p, call.trim_start());
-                    }
-                }
-            }
-        }
+    // Strictly anchored `perf trace` format: `0.000 ( 0.012 ms): comm/9001 openat(...) = 3`
+    if let Some((p, call)) = parse_perf_trace_prefix(rest) {
+        return (p, call);
     }
 
     if let Some(after_bracket) = rest.strip_prefix("[pid ") {
@@ -949,6 +1032,62 @@ fn strip_pid_and_timestamp(s: &str) -> (u32, &str) {
         }
     }
     (pid, rest)
+}
+
+/// Strictly anchored `perf trace` prefix parser requiring leading `<float> (<float> ms): <comm>/<pid> `
+/// (or empty duration parentheses `<float> (   ): <comm>/<pid> `) so traced I/O buffers cannot spoof
+/// `perf trace` headers.
+fn parse_perf_trace_prefix(s: &str) -> Option<(u32, &str)> {
+    let (ts, after_ts) = s.split_once(char::is_whitespace)?;
+    if !is_decimal_float(ts, true) {
+        return None;
+    }
+    let after_lparen = after_ts.trim_start().strip_prefix('(')?;
+    let (inside, after_colon) = after_lparen.split_once("): ")?;
+    let inside_trimmed = inside.trim();
+    if !inside_trimmed.is_empty() {
+        let dur = inside_trimmed.strip_suffix("ms")?.trim();
+        if !is_decimal_float(dur, false) {
+            return None;
+        }
+    }
+    let after_colon = after_colon.trim_start();
+    let (comm_pid, call) = after_colon.split_once(char::is_whitespace)?;
+    let (_, pid_s) = comm_pid.rsplit_once('/')?;
+    let pid = pid_s.parse::<u32>().ok()?;
+    Some((pid, call.trim_start()))
+}
+
+fn is_decimal_float(s: &str, require_dot: bool) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut dots = 0usize;
+    let mut digits_before = 0usize;
+    let mut digits_after = 0usize;
+    for b in s.bytes() {
+        if b == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return false;
+            }
+        } else if b.is_ascii_digit() {
+            if dots == 0 {
+                digits_before += 1;
+            } else {
+                digits_after += 1;
+            }
+        } else {
+            return false;
+        }
+    }
+    if require_dot {
+        dots == 1 && digits_before > 0 && digits_after > 0
+    } else if dots == 1 {
+        digits_before > 0 && digits_after > 0
+    } else {
+        digits_before > 0
+    }
 }
 
 fn strip_trailing_duration(s: &str) -> &str {
