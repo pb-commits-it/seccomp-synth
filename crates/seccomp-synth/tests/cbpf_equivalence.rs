@@ -787,3 +787,166 @@ fn multi_arch_differential_fault_injection_mutants_and_negative_control() {
         );
     }
 }
+
+/// Regression: constant and syscall harvesting must not drop high-value IP immediates or
+/// high-number landmark syscalls on realistic multi-bundle and large sparse filters, and
+/// `abi_guards_verified` must reflect `options.require_abi_guards`.
+#[test]
+fn catches_ip_backdoor_and_landmark_mutations_on_realistic_filters_and_honors_abi_guard_flag() {
+    use seccomp_synth::vm::equiv::{
+        check_equivalence, EquivalenceOptions, EvalTarget, ProbeCategory,
+    };
+    use seccomp_synth::vm::opcodes::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
+    use seccomp_synth::SockFilter;
+
+    // 1. README `http-worker` policy (7 bundles, >100 insns) with prepended 3-instruction IP backdoor.
+    let http_worker = parse_caps(
+        r#"
+        policy "http-worker" {
+            arch = x86_64;
+            default_action = errno(ENOSYS);
+
+            use capability base_runtime;
+            use capability stdio;
+            use capability read_files;
+            use capability threads;
+            use capability net_tcp_server;
+            use capability safe_tty;
+            use capability safe_prctl;
+        }
+    "#,
+    )
+    .unwrap();
+    let http_prog = compile_bpf(&http_worker).unwrap();
+    let det_opts = EquivalenceOptions {
+        arch: Arch::X86_64,
+        seed: 1,
+        random_samples: 0,
+        require_abi_guards: true,
+    };
+
+    for (offset, imm, label) in [
+        (8u32, 0xdead_beefu32, "lo32 high immediate"),
+        (12u32, 0x7fff_1337u32, "hi32 high immediate"),
+        (8u32, 42u32, "lo32 small immediate"),
+    ] {
+        let mut backdoored = vec![
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: offset,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: imm,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SeccompAction::Allow.to_ret_u32(),
+            },
+        ];
+        backdoored.extend_from_slice(&http_prog);
+
+        let rep = check_equivalence(
+            EvalTarget::Policy(&http_worker),
+            EvalTarget::Cbpf(&backdoored),
+            det_opts,
+        )
+        .unwrap();
+        assert!(
+            !rep.no_counterexample_found,
+            "http-worker IP backdoor ({label}, off={offset}, k={imm:#x}) must be caught deterministically"
+        );
+        assert_eq!(
+            rep.mismatch.as_ref().unwrap().category,
+            ProbeCategory::InstructionPointerBoundary,
+            "unexpected category for {label}"
+        );
+    }
+
+    // 2. 80-syscall sparse filter + high landmark syscall (`clone3 = 435`): both IP backdoor and
+    //    high-syscall mutation must be caught deterministically (even with random_samples = 0).
+    let mut sparse_src = String::from("arch = x86_64\ndefault_action = errno(ENOSYS)\n");
+    for i in 0..80u32 {
+        sparse_src.push_str(&format!("allow syscall {}\n", i * 2));
+    }
+    let sparse_base = parse_caps(&sparse_src).unwrap();
+    let sparse_prog = compile_bpf(&sparse_base).unwrap();
+
+    let mut sparse_ip = vec![
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 8,
+        },
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: 0xdead_beef,
+        },
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SeccompAction::Allow.to_ret_u32(),
+        },
+    ];
+    sparse_ip.extend_from_slice(&sparse_prog);
+    let rep_sparse_ip = check_equivalence(
+        EvalTarget::Policy(&sparse_base),
+        EvalTarget::Cbpf(&sparse_ip),
+        det_opts,
+    )
+    .unwrap();
+    assert!(!rep_sparse_ip.no_counterexample_found);
+    assert_eq!(
+        rep_sparse_ip.mismatch.as_ref().unwrap().category,
+        ProbeCategory::InstructionPointerBoundary
+    );
+
+    let mut sparse_with_clone3_src = sparse_src;
+    sparse_with_clone3_src.push_str("allow syscall clone3\n");
+    let sparse_with_clone3 = parse_caps(&sparse_with_clone3_src).unwrap();
+    let rep_landmark = check_equivalence(
+        EvalTarget::Policy(&sparse_with_clone3),
+        EvalTarget::Cbpf(&sparse_prog),
+        det_opts,
+    )
+    .unwrap();
+    assert!(
+        !rep_landmark.no_counterexample_found,
+        "high landmark syscall clone3 (nr=435) divergence must be caught deterministically on 80-syscall filter"
+    );
+    assert_eq!(rep_landmark.mismatch.as_ref().unwrap().nr, 435);
+
+    // 3. `require_abi_guards: false` must report `abi_guards_verified: false` and render honest text.
+    let no_guard_opts = EquivalenceOptions {
+        arch: Arch::X86_64,
+        seed: 1,
+        random_samples: 64,
+        require_abi_guards: false,
+    };
+    let rep_no_guard = check_equivalence(
+        EvalTarget::Policy(&http_worker),
+        EvalTarget::Cbpf(&http_prog),
+        no_guard_opts,
+    )
+    .unwrap();
+    assert!(rep_no_guard.no_counterexample_found);
+    assert!(
+        !rep_no_guard.abi_guards_verified,
+        "abi_guards_verified must be false when require_abi_guards is false"
+    );
+    assert!(
+        rep_no_guard.to_text().contains("ABI guards not required"),
+        "expected 'ABI guards not required' in text output, got: {}",
+        rep_no_guard.to_text()
+    );
+}

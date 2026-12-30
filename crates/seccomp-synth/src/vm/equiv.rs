@@ -16,7 +16,10 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::arch::{syscall_number, Arch, X32_SYSCALL_BIT};
+use crate::arch::{
+    syscall_number, Arch, AUDIT_ARCH_AARCH64, AUDIT_ARCH_ARM, AUDIT_ARCH_I386, AUDIT_ARCH_X86_64,
+    X32_SYSCALL_BIT,
+};
 use crate::codegen::{compile_bpf_with_options, CompileError, CompileOptions, DispatchStrategy};
 use crate::dsl::{
     ArgExpr, DslError, PolicyAst, PolicyRule, SeccompAction, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO,
@@ -24,7 +27,10 @@ use crate::dsl::{
 };
 use crate::ir::{CanonicalExpr, CanonicalPolicy};
 use crate::oci::{import_oci_seccomp, OciImportError, OciImportOptions, OciSeccomp};
-use crate::vm::opcodes::{BPF_ALU, BPF_AND, BPF_IMM, BPF_JMP, BPF_K, BPF_LD};
+use crate::vm::opcodes::{
+    BPF_ABS, BPF_ALU, BPF_IMM, BPF_JA, BPF_JMP, BPF_K, BPF_LD, BPF_LDX, BPF_LEN, BPF_MEM, BPF_MISC,
+    BPF_TXA, BPF_W,
+};
 use crate::vm::{eval_cbpf_unchecked_with_steps, verify_cbpf, VerifyError};
 use crate::{SeccompData, SockFilter};
 
@@ -38,8 +44,8 @@ const SECCOMP_RET_TRACE: u32 = 0x7ff0_0000;
 /// Linux `SECCOMP_RET_USER_NOTIF` (`0x7fc0_0000`).
 const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
 
-const MAX_HARVESTED_SYSCALLS: usize = 64;
-const MAX_HARVESTED_CONSTANTS: usize = 48;
+const MAX_EXTRA_ARG_SWEEP_SYSCALLS: usize = 64;
+const MAX_GENERIC_ARG_VALS: usize = 64;
 const DEFAULT_IP: u64 = 0x7fff_0000_1234;
 
 /// Evaluable seccomp filter or policy specification for differential VM testing.
@@ -151,7 +157,8 @@ pub struct EquivalenceReport {
     pub seed: u64,
     /// `true` iff every executed probe matched and all required ABI guards passed.
     pub no_counterexample_found: bool,
-    /// `true` iff all mandatory foreign-arch and x32 ABI-guard probes passed (or `require_abi_guards == false`).
+    /// `true` iff `options.require_abi_guards` was enabled and all mandatory foreign-arch and
+    /// x32 ABI-guard probes passed.
     pub abi_guards_verified: bool,
     /// Total number of `SeccompData` probes executed prior to completion or first mismatch.
     pub probes_executed: usize,
@@ -381,20 +388,57 @@ impl<'a> PreparedTarget<'a> {
 
 struct Harvested {
     syscalls: Vec<u32>,
-    constants: Vec<u64>,
+    landmarks: Vec<u32>,
+    predicated_syscalls: Vec<u32>,
+    arg_constants: Vec<u64>,
     per_arg: [Vec<u64>; 6],
+    ip_constants: Vec<u64>,
+    ip_lo_constants: Vec<u32>,
+    ip_hi_constants: Vec<u32>,
+}
+
+const SECURITY_LANDMARK_CONSTANTS: &[u64] = &[
+    0,
+    1,
+    0x2,
+    0x4,
+    0x6,
+    0x5401,
+    0x5412,
+    0x1_0000_5412,
+    0x1000_0000,
+    0xffff_ffff,
+    0x1_0000_0000,
+    u64::MAX,
+];
+
+fn is_abi_guard_const(k: u32) -> bool {
+    matches!(
+        k,
+        AUDIT_ARCH_X86_64 | AUDIT_ARCH_AARCH64 | AUDIT_ARCH_I386 | AUDIT_ARCH_ARM | X32_SYSCALL_BIT
+    )
+}
+
+#[derive(Default)]
+struct HarvestSets {
+    nrs: BTreeSet<u32>,
+    predicated_nrs: BTreeSet<u32>,
+    arg_consts: BTreeSet<u64>,
+    per_arg: [BTreeSet<u64>; 6],
+    ip_consts: BTreeSet<u64>,
+    ip_lo: BTreeSet<u32>,
+    ip_hi: BTreeSet<u32>,
 }
 
 impl Harvested {
     fn from_targets(arch: Arch, lhs: &PreparedTarget<'_>, rhs: &PreparedTarget<'_>) -> Self {
-        let mut nr_set: BTreeSet<u32> = BTreeSet::new();
-        let mut const_set: BTreeSet<u64> = BTreeSet::new();
-        let mut per_arg_sets: [BTreeSet<u64>; 6] = Default::default();
+        let mut sets = HarvestSets::default();
 
-        collect_target_constants(lhs, &mut nr_set, &mut const_set, &mut per_arg_sets);
-        collect_target_constants(rhs, &mut nr_set, &mut const_set, &mut per_arg_sets);
+        collect_target_constants(arch, lhs, &mut sets);
+        collect_target_constants(arch, rhs, &mut sets);
 
-        // Landmark syscalls across Linux 6.8 x86_64 and aarch64.
+        // Landmark syscalls across Linux 6.8 x86_64 and aarch64 (always retained, never dropped).
+        let mut landmark_set: BTreeSet<u32> = BTreeSet::new();
         for landmark_name in [
             "read",
             "write",
@@ -413,88 +457,144 @@ impl Harvested {
             "getpid",
         ] {
             if let Some(nr) = syscall_number(arch, landmark_name) {
-                nr_set.insert(nr);
+                landmark_set.insert(nr);
             }
         }
-        nr_set.insert(0);
-        nr_set.insert(461);
-        nr_set.insert(462);
+        landmark_set.insert(0);
+        landmark_set.insert(461);
+        landmark_set.insert(462);
 
-        // Security landmark constants.
-        for c in [
-            0u64,
-            1,
-            0x2,
-            0x4,
-            0x6,
-            0x5401,
-            0x5412,
-            0x1_0000_5412,
-            0x1000_0000,
-            0xffff_ffff,
-            0x1_0000_0000,
-            u64::MAX,
-        ] {
-            const_set.insert(c);
-        }
-
-        let syscalls: Vec<u32> = nr_set.into_iter().take(MAX_HARVESTED_SYSCALLS).collect();
-        let constants: Vec<u64> = const_set
-            .into_iter()
-            .take(MAX_HARVESTED_CONSTANTS)
-            .collect();
-        let per_arg = std::array::from_fn(|i| {
-            per_arg_sets[i]
-                .iter()
-                .copied()
-                .take(MAX_HARVESTED_CONSTANTS)
-                .collect()
-        });
+        sets.nrs.extend(landmark_set.iter().copied());
+        sets.arg_consts
+            .extend(SECURITY_LANDMARK_CONSTANTS.iter().copied());
 
         Self {
-            syscalls,
-            constants,
-            per_arg,
+            syscalls: sets.nrs.into_iter().collect(),
+            landmarks: landmark_set.into_iter().collect(),
+            predicated_syscalls: sets.predicated_nrs.into_iter().collect(),
+            arg_constants: sets.arg_consts.into_iter().collect(),
+            per_arg: std::array::from_fn(|i| sets.per_arg[i].iter().copied().collect()),
+            ip_constants: sets.ip_consts.into_iter().collect(),
+            ip_lo_constants: sets.ip_lo.into_iter().collect(),
+            ip_hi_constants: sets.ip_hi.into_iter().collect(),
         }
     }
 }
 
-fn collect_target_constants(
-    target: &PreparedTarget<'_>,
-    nrs: &mut BTreeSet<u32>,
-    consts: &mut BTreeSet<u64>,
-    per_arg: &mut [BTreeSet<u64>; 6],
-) {
+fn collect_target_constants(arch: Arch, target: &PreparedTarget<'_>, sets: &mut HarvestSets) {
     match target {
         PreparedTarget::Cbpf(insns) => {
+            let mut last_abs_off: Option<u32> = None;
+            let mut has_ip_load = false;
+            let mut all_data_immediates: BTreeSet<u32> = BTreeSet::new();
+
             for insn in *insns {
-                let cls = insn.code & 0x07;
-                let src = insn.code & 0x08;
-                if (cls == BPF_JMP && src == BPF_K)
-                    || insn.code == (BPF_ALU | BPF_AND | BPF_K)
-                    || insn.code == (BPF_LD | BPF_IMM)
-                {
-                    let k = insn.k;
-                    if k <= 465 {
-                        nrs.insert(k);
+                let code = insn.code;
+                if code == (BPF_LD | BPF_W | BPF_ABS) {
+                    last_abs_off = Some(insn.k);
+                    if insn.k == 8 || insn.k == 12 {
+                        has_ip_load = true;
                     }
-                    consts.insert(u64::from(k));
+                    continue;
+                }
+                if code == (BPF_LD | BPF_IMM) || code == (BPF_LDX | BPF_W | BPF_IMM) {
+                    let k = insn.k;
+                    all_data_immediates.insert(k);
+                    if code == (BPF_LD | BPF_IMM) {
+                        last_abs_off = None;
+                    }
+                    if k > 465 && !is_abi_guard_const(k) {
+                        sets.arg_consts.insert(u64::from(k));
+                        sets.ip_consts.insert(u64::from(k));
+                    }
+                    continue;
+                }
+                if code == (BPF_LD | BPF_W | BPF_LEN)
+                    || code == (BPF_LD | BPF_MEM)
+                    || code == (BPF_MISC | BPF_TXA)
+                {
+                    last_abs_off = None;
+                    continue;
+                }
+
+                let cls = code & 0x07;
+                let src = code & 0x08;
+                let is_cond_jmp_k = cls == BPF_JMP && src == BPF_K && code != (BPF_JMP | BPF_JA);
+                let is_alu_k = cls == BPF_ALU && src == BPF_K;
+                if !is_cond_jmp_k && !is_alu_k {
+                    continue;
+                }
+
+                let k = insn.k;
+                all_data_immediates.insert(k);
+                match last_abs_off {
+                    Some(0) => {
+                        // Syscall number dispatch immediate: keep separate from arg/IP constants.
+                        if k <= 465 || (!arch.has_x32_abi() && k < 0x1000) {
+                            sets.nrs.insert(k);
+                        }
+                    }
+                    Some(4) => {
+                        // seccomp_data.arch immediate: handled by ABI-guard probes.
+                    }
+                    Some(8) => {
+                        sets.ip_lo.insert(k);
+                        sets.ip_consts.insert(u64::from(k));
+                    }
+                    Some(12) => {
+                        sets.ip_hi.insert(k);
+                        sets.ip_consts.insert(u64::from(k));
+                    }
+                    Some(off) if (16..64).contains(&off) => {
+                        let arg_idx = ((off - 16) / 8) as usize;
+                        let is_hi = ((off - 16) % 8) == 4;
+                        if is_hi {
+                            let shifted = u64::from(k) << 32;
+                            sets.per_arg[arg_idx].insert(shifted);
+                            sets.arg_consts.insert(shifted);
+                            sets.arg_consts.insert(u64::from(k));
+                        } else {
+                            sets.per_arg[arg_idx].insert(u64::from(k));
+                            sets.arg_consts.insert(u64::from(k));
+                        }
+                        if k > 465 && !is_abi_guard_const(k) {
+                            sets.ip_consts.insert(u64::from(k));
+                        }
+                    }
+                    _ => {
+                        if k <= 465 {
+                            sets.nrs.insert(k);
+                        } else if !is_abi_guard_const(k) {
+                            sets.arg_consts.insert(u64::from(k));
+                            sets.ip_consts.insert(u64::from(k));
+                        }
+                    }
+                }
+            }
+
+            // If this cBPF program inspects `instruction_pointer` (offsets 8 or 12), include every
+            // distinct data immediate without truncation so obfuscated or scratch-routed IP checks
+            // are always probed.
+            if has_ip_load {
+                for k in all_data_immediates {
+                    sets.ip_consts.insert(u64::from(k));
                 }
             }
         }
         PreparedTarget::ExpandedPolicy { rules, .. } => {
             for rule in rules {
-                nrs.insert(rule.syscall);
+                sets.nrs.insert(rule.syscall);
                 if let Some(ref expr) = rule.predicate {
-                    collect_arg_expr_constants(expr, consts, per_arg);
+                    sets.predicated_nrs.insert(rule.syscall);
+                    collect_arg_expr_constants(expr, &mut sets.arg_consts, &mut sets.per_arg);
                 }
             }
         }
         PreparedTarget::Canonical(canon) => {
-            collect_canonical_constants(canon, nrs, consts, per_arg);
+            collect_canonical_constants(canon, sets);
         }
         PreparedTarget::OwnedCanonical(canon) => {
-            collect_canonical_constants(canon, nrs, consts, per_arg);
+            collect_canonical_constants(canon, sets);
         }
     }
 }
@@ -527,17 +627,13 @@ fn collect_arg_expr_constants(
     }
 }
 
-fn collect_canonical_constants(
-    canon: &CanonicalPolicy,
-    nrs: &mut BTreeSet<u32>,
-    consts: &mut BTreeSet<u64>,
-    per_arg: &mut [BTreeSet<u64>; 6],
-) {
+fn collect_canonical_constants(canon: &CanonicalPolicy, sets: &mut HarvestSets) {
     for (&nr, chain) in &canon.syscalls {
-        nrs.insert(nr);
+        sets.nrs.insert(nr);
         for rule in chain {
             if let Some(ref pred) = rule.predicate {
-                collect_canonical_expr_constants(pred, consts, per_arg);
+                sets.predicated_nrs.insert(nr);
+                collect_canonical_expr_constants(pred, &mut sets.arg_consts, &mut sets.per_arg);
             }
         }
     }
@@ -660,7 +756,7 @@ pub fn check_equivalence(
                 args: [0; 6],
             };
             if let Some(cx) = runner.probe(ProbeCategory::X32AbiGuard, &boundary, false) {
-                return Ok(runner.finish_mismatch(cx, true));
+                return Ok(runner.finish_mismatch(cx, options.require_abi_guards));
             }
         }
         Arch::Aarch64 => {
@@ -674,13 +770,14 @@ pub fn check_equivalence(
                     args: [0; 6],
                 };
                 if let Some(cx) = runner.probe(ProbeCategory::SyscallBoundary, &data, false) {
-                    return Ok(runner.finish_mismatch(cx, true));
+                    return Ok(runner.finish_mismatch(cx, options.require_abi_guards));
                 }
             }
         }
     }
 
-    // Phase 2A: Syscall number boundary corpus (`nr - 1`, `nr`, `nr + 1`).
+    // Phase 2A: Syscall number boundary corpus (`nr - 1`, `nr`, `nr + 1`) across all harvested
+    // syscalls and Linux 6.8 landmarks.
     let mut nr_boundary_set: BTreeSet<i32> = BTreeSet::new();
     for &nr in &harvested.syscalls {
         if nr > 0 {
@@ -699,13 +796,13 @@ pub fn check_equivalence(
             args: [0; 6],
         };
         if let Some(cx) = runner.probe(ProbeCategory::SyscallBoundary, &data, false) {
-            return Ok(runner.finish_mismatch(cx, true));
+            return Ok(runner.finish_mismatch(cx, options.require_abi_guards));
         }
     }
 
     // Phase 2B: 64-bit argument boundary & high-word spoofing corpus.
     let mut expanded_vals: BTreeSet<u64> = BTreeSet::new();
-    for &v in &harvested.constants {
+    for &v in &harvested.arg_constants {
         for cand in [
             0u64,
             1,
@@ -720,11 +817,26 @@ pub fn check_equivalence(
             expanded_vals.insert(cand);
         }
     }
-    let arg_probe_vals: Vec<u64> = expanded_vals.into_iter().take(128).collect();
+    let arg_probe_vals: Vec<u64> = expanded_vals.into_iter().collect();
+    // Bounded generic fallback values for unpredicated argument slots, always retaining landmarks.
+    let mut generic_arg_set: BTreeSet<u64> = SECURITY_LANDMARK_CONSTANTS.iter().copied().collect();
+    generic_arg_set.extend(arg_probe_vals.iter().copied().take(MAX_GENERIC_ARG_VALS));
+    let generic_arg_vals: Vec<u64> = generic_arg_set.into_iter().collect();
     let base_tuple: [u64; 6] =
         std::array::from_fn(|i| harvested.per_arg[i].first().copied().unwrap_or(0));
 
-    for &nr in harvested.syscalls.iter().take(32) {
+    let mut arg_sweep_nrs: BTreeSet<u32> = BTreeSet::new();
+    arg_sweep_nrs.extend(harvested.predicated_syscalls.iter().copied());
+    arg_sweep_nrs.extend(harvested.landmarks.iter().copied());
+    arg_sweep_nrs.extend(
+        harvested
+            .syscalls
+            .iter()
+            .copied()
+            .take(MAX_EXTRA_ARG_SWEEP_SYSCALLS),
+    );
+
+    for nr in arg_sweep_nrs {
         for arg_idx in 0..6usize {
             let specific = &harvested.per_arg[arg_idx];
             if !specific.is_empty() {
@@ -747,7 +859,7 @@ pub fn check_equivalence(
                         if let Some(cx) =
                             runner.probe(ProbeCategory::ArgBoundaryAndHighWord, &data0, false)
                         {
-                            return Ok(runner.finish_mismatch(cx, true));
+                            return Ok(runner.finish_mismatch(cx, options.require_abi_guards));
                         }
                         if base_tuple != [0; 6] {
                             let mut args_b = base_tuple;
@@ -761,13 +873,13 @@ pub fn check_equivalence(
                             if let Some(cx) =
                                 runner.probe(ProbeCategory::ArgBoundaryAndHighWord, &data_b, false)
                             {
-                                return Ok(runner.finish_mismatch(cx, true));
+                                return Ok(runner.finish_mismatch(cx, options.require_abi_guards));
                             }
                         }
                     }
                 }
             } else {
-                for &cand in arg_probe_vals.iter().take(24) {
+                for &cand in &generic_arg_vals {
                     let mut args = [0u64; 6];
                     args[arg_idx] = cand;
                     let data = SeccompData {
@@ -779,14 +891,14 @@ pub fn check_equivalence(
                     if let Some(cx) =
                         runner.probe(ProbeCategory::ArgBoundaryAndHighWord, &data, false)
                     {
-                        return Ok(runner.finish_mismatch(cx, true));
+                        return Ok(runner.finish_mismatch(cx, options.require_abi_guards));
                     }
                 }
             }
         }
     }
 
-    // Phase 2C: `instruction_pointer` boundary + harvested-constant sweep (F6).
+    // Phase 2C: `instruction_pointer` boundary + complete harvested-constant sweep (offsets 8/12).
     let mut ip_vals: BTreeSet<u64> = BTreeSet::from([
         0u64,
         0x1000,
@@ -795,21 +907,56 @@ pub fn check_equivalence(
         0x1_0000_0000,
         u64::MAX,
     ]);
-    for &c in &harvested.constants {
+    for &lo in &harvested.ip_lo_constants {
+        let u = u64::from(lo);
+        ip_vals.insert(u);
+        ip_vals.insert(u.wrapping_sub(1));
+        ip_vals.insert(u.wrapping_add(1));
+        ip_vals.insert((DEFAULT_IP & 0xffff_ffff_0000_0000) | u);
+    }
+    for &hi in &harvested.ip_hi_constants {
+        let u = u64::from(hi) << 32;
+        ip_vals.insert(u);
+        ip_vals.insert(u64::from(hi.wrapping_sub(1)) << 32);
+        ip_vals.insert(u64::from(hi.wrapping_add(1)) << 32);
+        ip_vals.insert(u | (DEFAULT_IP & 0xffff_ffff));
+    }
+    if !harvested.ip_lo_constants.is_empty()
+        && !harvested.ip_hi_constants.is_empty()
+        && harvested
+            .ip_lo_constants
+            .len()
+            .saturating_mul(harvested.ip_hi_constants.len())
+            <= 256
+    {
+        for &hi in &harvested.ip_hi_constants {
+            for &lo in &harvested.ip_lo_constants {
+                ip_vals.insert((u64::from(hi) << 32) | u64::from(lo));
+            }
+        }
+    }
+    for &c in &harvested.ip_constants {
         ip_vals.insert(c);
         ip_vals.insert(c.wrapping_sub(1));
         ip_vals.insert(c.wrapping_add(1));
         ip_vals.insert(c << 32);
         ip_vals.insert((c << 32) | (c & 0xffff_ffff));
     }
-    let ip_syscalls: Vec<i32> = harvested
-        .syscalls
-        .iter()
-        .take(8)
-        .map(|&n| n as i32)
-        .collect();
+
+    // Probe both typically-allowed and typically-denied landmarks (plus low/high harvested syscalls)
+    // so IP-conditioned allow AND deny backdoors are caught regardless of policy density.
+    let mut ip_syscall_set: BTreeSet<i32> = BTreeSet::new();
+    for &nr in &harvested.landmarks {
+        ip_syscall_set.insert(nr as i32);
+    }
+    for &nr in harvested.syscalls.iter().take(4) {
+        ip_syscall_set.insert(nr as i32);
+    }
+    for &nr in harvested.syscalls.iter().rev().take(4) {
+        ip_syscall_set.insert(nr as i32);
+    }
     for ip in ip_vals {
-        for &nr in &ip_syscalls {
+        for &nr in &ip_syscall_set {
             let data = SeccompData {
                 nr,
                 arch: native_arch,
@@ -818,7 +965,7 @@ pub fn check_equivalence(
             };
             if let Some(cx) = runner.probe(ProbeCategory::InstructionPointerBoundary, &data, false)
             {
-                return Ok(runner.finish_mismatch(cx, true));
+                return Ok(runner.finish_mismatch(cx, options.require_abi_guards));
             }
         }
     }
@@ -862,7 +1009,7 @@ pub fn check_equivalence(
             args,
         };
         if let Some(cx) = runner.probe(ProbeCategory::SeededRandom, &data, false) {
-            return Ok(runner.finish_mismatch(cx, true));
+            return Ok(runner.finish_mismatch(cx, options.require_abi_guards));
         }
     }
 
@@ -870,7 +1017,7 @@ pub fn check_equivalence(
         arch: options.arch,
         seed: options.seed,
         no_counterexample_found: true,
-        abi_guards_verified: true,
+        abi_guards_verified: options.require_abi_guards,
         probes_executed: runner.probes_executed,
         mismatch: None,
         step_stats: runner.step_stats,
