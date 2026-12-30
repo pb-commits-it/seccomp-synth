@@ -20,7 +20,8 @@ pub mod vm;
 pub use crate::arch::Arch;
 pub use crate::audit::{
     audit_policy, audit_policy_with_stats, AuditFinding, AuditReport, AuditSeverity, AuditStats,
-    AUDIT_RULE_IDS,
+    EscapeChain, EscapeEdge, EscapeGraph, EscapeNode, EscapeNodeKind, AUDIT_RULE_IDS,
+    ESCAPE_GRAPH_RULE_IDS,
 };
 pub use crate::codegen::{
     compile_bpf, compile_bpf_linear, compile_bpf_with_options, compile_canonical_bpf,

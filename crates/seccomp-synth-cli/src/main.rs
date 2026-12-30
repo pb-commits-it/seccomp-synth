@@ -111,7 +111,7 @@ enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Statically verify a .caps manifest or OCI seccomp.json across all 16 rules (SSA001-SSA016).
+    /// Statically verify a .caps manifest or OCI seccomp.json across SSA001-SSA016 and escape-graph SEG001-SEG006.
     Audit {
         /// Path to .caps policy manifest or OCI seccomp.json profile.
         policy: PathBuf,
@@ -328,7 +328,7 @@ fn run(cli: Cli) -> Result<ExitCode, (u8, String)> {
                 AuditFormat::Text => report.to_text(),
                 AuditFormat::Json => report.to_json().map_err(|e| (1, e.to_string()))?,
                 AuditFormat::Sarif => report
-                    .to_sarif_json(&policy.display().to_string())
+                    .to_sarif_json(&normalize_sarif_uri(&policy))
                     .map_err(|e| (1, e.to_string()))?,
             };
             write_output(None, rendered.as_bytes())?;
@@ -545,6 +545,22 @@ fn parse_u64_arg(raw: &str) -> Result<u64, (u8, String)> {
     } else {
         s.parse::<u64>()
             .map_err(|_| (2, format!("invalid integer '{raw}' for --seed")))
+    }
+}
+
+fn normalize_sarif_uri(path: &Path) -> String {
+    if path.is_absolute() {
+        return path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "policy.caps".to_string());
+    }
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let stripped = raw.strip_prefix("./").unwrap_or(&raw);
+    if stripped.is_empty() {
+        "policy.caps".to_string()
+    } else {
+        stripped.to_string()
     }
 }
 

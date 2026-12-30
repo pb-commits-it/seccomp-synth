@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use seccomp_synth::arch::{all_syscalls, Arch};
-use seccomp_synth::audit::{AuditFinding, AuditReport, AuditSeverity, AUDIT_RULE_IDS};
+use seccomp_synth::audit::{AuditFinding, AuditReport, AuditSeverity, EscapeGraph, AUDIT_RULE_IDS};
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -312,8 +312,11 @@ fn audit_rule_count_and_ssa016_doc_parity() {
                 line: Some(i + 1),
                 message: format!("synthetic finding for {id}"),
                 remediation: "synthetic remediation".to_string(),
+                witness_args: None,
+                chain_path: Vec::new(),
             })
             .collect(),
+        escape_graph: EscapeGraph::default(),
     };
     let sarif_text = synthetic
         .to_sarif_json("synthetic.caps")

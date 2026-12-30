@@ -1,9 +1,11 @@
-//! Static 64-bit interval/bitmask dead-rule prover and 16-rule kernel-escape auditor (`SSA001`–`SSA016`).
+//! Static 64-bit interval/bitmask dead-rule prover, 16-rule kernel-escape auditor
+//! (`SSA001`–`SSA016`), and 6-rule container escape-graph exposure analyzer (`SEG001`–`SEG006`).
 
 pub mod domain;
 pub(crate) mod expr;
+pub mod graph;
 mod rules;
-mod sarif;
+pub(crate) mod sarif;
 
 use std::fmt;
 
@@ -12,11 +14,15 @@ use serde::{Deserialize, Serialize};
 use crate::arch::Arch;
 use crate::dsl::{DslError, PolicyAst};
 
+pub use self::graph::{
+    EscapeChain, EscapeEdge, EscapeGraph, EscapeNode, EscapeNodeKind, ESCAPE_GRAPH_RULE_IDS,
+};
+
 /// All 16 static audit rule identifiers (`SSA001`–`SSA016`), including fail-closed work-budget
 /// exhaustion (`SSA016`, `High` severity at `1,000,000` cube ops).
 pub const AUDIT_RULE_IDS: [&str; 16] = rules::AUDIT_RULE_IDS;
 
-/// Finding severity for `SSA001`–`SSA016`.
+/// Finding severity for `SSA001`–`SSA016` and `SEG001`–`SEG006`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditSeverity {
@@ -24,7 +30,7 @@ pub enum AuditSeverity {
     Warning,
     /// High-risk privilege-escalation, hardening hole, or fail-closed work-budget exhaustion (`SSA007`, `SSA013`–`SSA016`).
     High,
-    /// Critical container-escape or seccomp-bypass vector (`SSA003`–`SSA006`, `SSA008`–`SSA012`).
+    /// Critical container-escape, composite exposure chain, or seccomp-bypass vector (`SSA003`–`SSA006`, `SSA008`–`SSA012`, `SEG001`–`SEG006`).
     Critical,
 }
 
@@ -41,29 +47,61 @@ impl fmt::Display for AuditSeverity {
 /// Single diagnostic produced by [`audit_policy`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditFinding {
-    /// Stable rule code (`SSA001`–`SSA016`).
+    /// Stable rule code (`SSA001`–`SSA016` or `SEG001`–`SEG006`).
     pub rule_id: String,
     /// Finding severity.
     pub severity: AuditSeverity,
     /// Syscall involved, if applicable.
     pub syscall: Option<String>,
-    /// 1-based line number in the `.caps` file, if directly user-authored.
+    /// 1-based line number in the `.caps` file, if directly user-authored (`None` for bundles/OCI JSON).
     pub line: Option<usize>,
     /// Plain-language description of the finding.
     pub message: String,
     /// Actionable remediation guidance.
     pub remediation: String,
+    /// Verified concrete 64-bit register witness `args[0..6]` permitting the flagged vector, if available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_args: Option<[u64; 6]>,
+    /// Ordered escape-graph node IDs for composite exposure findings (`SEG001`–`SEG006`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain_path: Vec<String>,
 }
 
-/// Complete static audit report for a `.caps` policy.
+impl AuditFinding {
+    /// Constructs a finding with empty `witness_args` and `chain_path`.
+    pub fn new(
+        rule_id: impl Into<String>,
+        severity: AuditSeverity,
+        syscall: Option<String>,
+        line: Option<usize>,
+        message: impl Into<String>,
+        remediation: impl Into<String>,
+    ) -> Self {
+        Self {
+            rule_id: rule_id.into(),
+            severity,
+            syscall,
+            line,
+            message: message.into(),
+            remediation: remediation.into(),
+            witness_args: None,
+            chain_path: Vec::new(),
+        }
+    }
+}
+
+/// Complete static audit report for a `.caps` or imported OCI policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditReport {
     /// Target architecture audited.
     pub arch: Arch,
     /// Total expanded rules analyzed.
     pub rules_analyzed: usize,
-    /// All triggered findings in deterministic order.
+    /// All triggered findings (`SSA001`–`SSA016` and `SEG001`–`SEG006`) in deterministic order.
     pub findings: Vec<AuditFinding>,
+    /// Composite multi-syscall co-reachability container escape exposure graph.
+    #[serde(default)]
+    pub escape_graph: EscapeGraph,
 }
 
 impl AuditReport {
@@ -98,9 +136,19 @@ impl AuditReport {
                 .line
                 .map_or_else(|| "capability".into(), |l| format!("line {l}"));
             out.push_str(&format!(
-                "  [{}] {} ({}): {}\n    fix: {}\n",
-                f.severity, f.rule_id, loc, f.message, f.remediation
+                "  [{}] {} ({}): {}\n",
+                f.severity, f.rule_id, loc, f.message
             ));
+            if let Some(args) = f.witness_args {
+                out.push_str(&format!(
+                    "    witness: [{:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x}]\n",
+                    args[0], args[1], args[2], args[3], args[4], args[5]
+                ));
+            }
+            if !f.chain_path.is_empty() {
+                out.push_str(&format!("    chain: {}\n", f.chain_path.join(" -> ")));
+            }
+            out.push_str(&format!("    fix: {}\n", f.remediation));
         }
         out
     }
@@ -125,22 +173,25 @@ pub struct AuditStats {
     pub budget_exhausted: bool,
 }
 
-/// Runs the exact 64-bit interval/bitmask static auditor (`SSA001`–`SSA016`) on `policy`
-/// and returns both the [`AuditReport`] and deterministic [`AuditStats`].
+/// Runs the exact 64-bit interval/bitmask static auditor (`SSA001`–`SSA016`) and container
+/// escape-graph exposure analyzer (`SEG001`–`SEG006`) on `policy`, returning both the
+/// [`AuditReport`] and deterministic [`AuditStats`].
 pub fn audit_policy_with_stats(policy: &PolicyAst) -> Result<(AuditReport, AuditStats), DslError> {
     let expanded = policy.expand_capabilities()?;
-    let (findings, stats) = rules::evaluate_rules(policy, &expanded);
+    let (findings, escape_graph, stats) = rules::evaluate_rules(policy, &expanded);
     Ok((
         AuditReport {
             arch: policy.arch,
             rules_analyzed: expanded.len(),
             findings,
+            escape_graph,
         },
         stats,
     ))
 }
 
-/// Runs the exact 64-bit interval/bitmask static auditor (`SSA001`–`SSA016`) on `policy`.
+/// Runs the exact 64-bit interval/bitmask static auditor (`SSA001`–`SSA016` + `SEG001`–`SEG006`)
+/// on `policy`.
 pub fn audit_policy(policy: &PolicyAst) -> Result<AuditReport, DslError> {
     audit_policy_with_stats(policy).map(|(report, _)| report)
 }
@@ -192,8 +243,6 @@ mod tests {
             };
             assert!(other.reduce());
             let pieces = U64Domain::TOP.subtract(other);
-            // Flip every single bit in `mask` one at a time from `val` — every flipped value
-            // MUST lie in at least one residual piece, while `val` itself MUST NOT.
             assert!(pieces
                 .iter()
                 .all(|p| p.intersect(U64Domain::point(val)).is_none()));

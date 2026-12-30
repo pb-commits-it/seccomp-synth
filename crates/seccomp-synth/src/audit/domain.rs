@@ -435,4 +435,36 @@ impl ArgSet {
     pub fn is_exact_allowlist(&self, arg: u8) -> bool {
         !self.cubes.is_empty() && self.cubes.iter().all(|c| c.0[arg as usize].is_singleton())
     }
+
+    /// Extracts a concrete 6-register witness tuple from the first reachable reduced cube,
+    /// or `None` if this set is empty.
+    pub fn sample_witness(&self) -> Option<[u64; 6]> {
+        let first = self.cubes.first()?;
+        Some(std::array::from_fn(|i| first.0[i].lo))
+    }
+
+    /// Extracts a concrete 6-register witness tuple satisfying `(args[arg] & mask) == value`
+    /// from the first intersecting reduced cube, or `None` if none exists.
+    pub fn witness_for_masked(&self, arg: u8, mask: u64, value: u64) -> Option<[u64; 6]> {
+        if (value & !mask) != 0 || (arg as usize) >= 6 {
+            return None;
+        }
+        let mut probe = U64Domain {
+            lo: 0,
+            hi: u64::MAX,
+            must_be_one: value,
+            must_be_zero: mask & !value,
+        };
+        if !probe.reduce() {
+            return None;
+        }
+        for cube in &self.cubes {
+            if let Some(inter) = cube.0[arg as usize].intersect(probe) {
+                let mut args = std::array::from_fn(|i| cube.0[i].lo);
+                args[arg as usize] = inter.lo;
+                return Some(args);
+            }
+        }
+        None
+    }
 }
