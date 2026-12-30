@@ -151,6 +151,8 @@ if git rev-parse --verify HEAD >/dev/null 2>&1; then
   else
     echo "[verify] notice: skipping maintainer SSH commit-metadata check (maintainer signing key/identity not configured in this clone)"
   fi
+else
+  echo "[verify] notice: skipping maintainer SSH commit-metadata check (not inside a git checkout)"
 fi
 
 if [ "$QUICK_BENCH" = "true" ]; then

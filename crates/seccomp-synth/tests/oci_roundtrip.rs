@@ -23,7 +23,7 @@ fn probe(arch: Arch, nr: u32, args: [u64; 6]) -> SeccompData {
     }
 }
 
-/// Defect 2.1 (Red -> Green): omitted `valueTwo` in OCI `args[]` must default to `0`.
+/// Omitted `valueTwo` in OCI `args[]` must default to `0`.
 #[test]
 fn imports_omitted_value_two() {
     let json = r#"{
@@ -55,7 +55,7 @@ fn imports_omitted_value_two() {
     );
 }
 
-/// Defect 2.2 (Red -> Green): Docker/Moby `"args": null` must deserialize as empty `args`.
+/// Docker/Moby `"args": null` must deserialize as empty `args`.
 #[test]
 fn imports_null_args_array() {
     let json = r#"{
@@ -81,7 +81,7 @@ fn imports_null_args_array() {
     );
 }
 
-/// Defect 2.3 (Red -> Green): OCI `SCMP_ACT_KILL` maps to `KillThread` (`0x0000_0000`),
+/// OCI `SCMP_ACT_KILL` maps to `KillThread` (`0x0000_0000`),
 /// while `SCMP_ACT_KILL_PROCESS` maps to `KillProcess` (`0x8000_0000`).
 #[test]
 fn scmp_act_kill_maps_to_kill_thread() {
@@ -116,7 +116,7 @@ fn scmp_act_kill_maps_to_kill_thread() {
     );
 }
 
-/// Defect 2.4 (Red -> Green): Moby `includes`/`excludes` (`caps`, `arches`, `minKernel`)
+/// Moby `includes`/`excludes` (`caps`, `arches`, `minKernel`)
 /// evaluation with `CapPreset::Unprivileged` vs `CapPreset::DockerDefault` vs `--cap`.
 #[test]
 fn evaluates_moby_includes_excludes() {
@@ -277,7 +277,7 @@ fn evaluates_moby_includes_excludes() {
     ));
 }
 
-/// Defect 2.5 (Red -> Green): Independent upstream `runc`/`libseccomp` precedence verdicts.
+/// Independent upstream `runc`/`libseccomp` precedence verdicts.
 #[test]
 fn runc_libseccomp_precedence_and_empty_arches() {
     let ioctl_nr = syscall_number(Arch::X86_64, "ioctl").unwrap();
@@ -421,7 +421,7 @@ fn runc_libseccomp_precedence_and_empty_arches() {
     ));
 }
 
-/// Defect 2.6 (Red -> Green): `args[].index >= 6` must fail closed without panicking.
+/// `args[].index >= 6` must fail closed without panicking.
 #[test]
 fn rejects_arg_index_ge_6_without_panic() {
     let json = r#"{

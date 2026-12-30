@@ -593,7 +593,7 @@ fn make_or(items: Vec<TriExpr>) -> TriExpr {
     }
 }
 
-/// Fixpoint per-syscall rule-chain canonicalization (F2: iterated until convergence so
+/// Fixpoint per-syscall rule-chain canonicalization (iterated until convergence so
 /// `e || !e -> True` truncation and the 512-node cap always achieve strict `renormalize()`
 /// idempotence).
 fn canonicalize_rule_chain(

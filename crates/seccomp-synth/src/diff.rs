@@ -585,7 +585,7 @@ pub fn diff_policies(
                                 if b_eval == a && h_eval == b {
                                     Some(args)
                                 } else {
-                                    // C6-b: witness self-verification failure MUST fail closed!
+                                    // Witness self-verification failure MUST fail closed.
                                     approximate = true;
                                     soundness_degraded = true;
                                     None

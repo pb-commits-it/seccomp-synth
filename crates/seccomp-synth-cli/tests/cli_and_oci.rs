@@ -285,7 +285,7 @@ fn compile_canonical_flag_reduces_redundant_insns_and_keeps_v01_oci_golden_ident
         );
     }
 
-    // C1-d: Default compile_oci_json (without --canonical) preserves exact v0.1 JSON layout.
+    // Default compile_oci_json (without --canonical) preserves exact v0.1 JSON layout.
     let golden_ast = parse_caps(
         r#"
         arch = x86_64
@@ -491,7 +491,7 @@ fn cli_verify_multi_arch_pass_fail_import_flags_and_invalid_json() {
         assert_eq!(v["strategies"].as_array().unwrap().len(), 3);
     }
 
-    // F5: verify supports --cap-preset / --cap / --kernel-version matching compile!
+    // Verify supports --cap-preset / --cap / --kernel-version matching compile.
     let moby_json_path = tmp.join("moby.json");
     let moby_bpf_path = tmp.join("moby_admin.bpf");
     std::fs::write(

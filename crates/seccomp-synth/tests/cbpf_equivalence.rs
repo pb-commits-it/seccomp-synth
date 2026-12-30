@@ -649,7 +649,7 @@ fn multi_arch_differential_fault_injection_mutants_and_negative_control() {
         ProbeCategory::SyscallBoundary | ProbeCategory::ArgBoundaryAndHighWord
     ));
 
-    // Mutant 6 (F6): Filter branching on instruction_pointer offset 8 with arbitrary immediate 0xdead_beef!
+    // Mutant 6: Filter branching on instruction_pointer offset 8 with arbitrary immediate 0xdead_beef.
     let mut m6 = vec![
         // Check arch first
         SockFilter {
@@ -740,7 +740,7 @@ fn multi_arch_differential_fault_injection_mutants_and_negative_control() {
         ProbeCategory::WrongArchGuard
     );
 
-    // Equivalent-mutant negative control (C3-b): under default_action = kill_process, bypassing
+    // Equivalent-mutant negative control: under default_action = kill_process, bypassing
     // the x32 jump falls through the BST to the kill_process default sink -> observationally equivalent!
     let kill_policy = parse_caps(
         r#"

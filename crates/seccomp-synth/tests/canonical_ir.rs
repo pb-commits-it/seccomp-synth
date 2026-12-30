@@ -285,7 +285,7 @@ fn algebraic_folding_demorgan_complements_and_fixpoint_pass5() {
         ]))
     );
 
-    // F2 fixpoint test: adjacent e || !e folds to True -> truncates trailing deny rule in one normalize_policy call!
+    // Fixpoint complement test: adjacent e || !e folds to True -> truncates trailing deny rule in one normalize_policy call.
     let complement_chain = parse_caps(
         r#"
         arch = x86_64
@@ -335,7 +335,7 @@ fn preserves_mixed_action_order_and_eliminates_only_trailing_default_action() {
         Some(CanonicalExpr::Or(ref v)) if v.len() == 2
     ));
 
-    // Aarch64 alias `fstatat` normalizes to canonical `newfstatat` and round-trips cleanly (F1).
+    // Aarch64 alias `fstatat` normalizes to canonical `newfstatat` and round-trips cleanly.
     let alias_policy = parse_caps(
         r#"
         arch = aarch64
@@ -383,23 +383,23 @@ fn coalescing_caps_at_max_canonical_rule_expr_nodes_and_round_trips_caps() {
         assert!(rt_canon.semantic_eq(&canon));
     }
 
-    // F2 fixpoint boundary test: 256 leaves (511 binary nodes) + complementary pair right after!
-    let mut f2_src = String::from("arch = x86_64\ndefault_action = errno(EPERM)\n");
+    // Fixpoint boundary test: 256 leaves (511 binary nodes) + complementary pair right after.
+    let mut fixpoint_src = String::from("arch = x86_64\ndefault_action = errno(EPERM)\n");
     for i in 0..256u64 {
-        f2_src.push_str(&format!(
+        fixpoint_src.push_str(&format!(
             "allow syscall read where arg0 == {:#x}\n",
             0x8000 + i
         ));
     }
-    f2_src.push_str("allow syscall read where arg1 == 42\n");
-    f2_src.push_str("allow syscall read where arg1 != 42\n");
-    f2_src.push_str("deny syscall read where arg2 == 7\n");
-    let f2_ast = parse_caps(&f2_src).unwrap();
-    let f2_canon = normalize_policy(&f2_ast).unwrap();
+    fixpoint_src.push_str("allow syscall read where arg1 == 42\n");
+    fixpoint_src.push_str("allow syscall read where arg1 != 42\n");
+    fixpoint_src.push_str("deny syscall read where arg2 == 7\n");
+    let fixpoint_ast = parse_caps(&fixpoint_src).unwrap();
+    let fixpoint_canon = normalize_policy(&fixpoint_ast).unwrap();
     let read_nr = syscall_number(Arch::X86_64, "read").unwrap();
-    assert_eq!(f2_canon.syscalls[&read_nr].len(), 1);
-    assert_eq!(f2_canon.syscalls[&read_nr][0].predicate, None);
-    assert_eq!(f2_canon.renormalize(), f2_canon);
+    assert_eq!(fixpoint_canon.syscalls[&read_nr].len(), 1);
+    assert_eq!(fixpoint_canon.syscalls[&read_nr][0].predicate, None);
+    assert_eq!(fixpoint_canon.renormalize(), fixpoint_canon);
 }
 
 #[test]

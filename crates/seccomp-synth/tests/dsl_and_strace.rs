@@ -218,7 +218,7 @@ fn strace_and_perf_trace_learn_deterministic_hardened_caps() {
     assert_eq!(num_rt.rules[0].syscall, 336);
 }
 
-/// Defect 5.1 (Red -> Green): numeric hex/octal and `perf trace` W^X calls must emit W^X warnings
+/// Numeric hex/octal and `perf trace` W^X calls must emit W^X warnings
 /// while still enforcing `wx_safe_predicate()`.
 #[test]
 fn numeric_and_perf_wx_emit_warning() {
@@ -257,7 +257,7 @@ fn numeric_and_perf_wx_emit_warning() {
     );
 }
 
-/// Defect 5.2 / Probe C (Red -> Green): balanced disjunction + `MAX_LEARNED_DISJUNCTS = 128` cap.
+/// Balanced disjunction synthesis and `MAX_LEARNED_DISJUNCTS = 128` cap preserve re-parseability.
 #[test]
 fn reparse_25_distinct_ioctl_cmds() {
     use seccomp_synth::trace_ingest::MAX_LEARNED_DISJUNCTS;

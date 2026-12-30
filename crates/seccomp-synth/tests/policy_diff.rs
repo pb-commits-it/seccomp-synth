@@ -121,12 +121,12 @@ fn detects_64bit_high_word_and_clone_mask_widenings_with_verified_witnesses() {
     assert!(results.iter().any(|r| r["ruleId"] == "SEG001"));
 }
 
-/// F8 alignment: synthetic Docker-default profile (including Moby `socket(arg0 != 40)` AF_VSOCK
+/// Synthetic Docker-default profile (including Moby `socket(arg0 != 40)` AF_VSOCK
 /// restriction and `clone(0x7E02_0000)`) compared against:
 /// 1. Hardened `.caps` with safe `socket(AF_INET || AF_INET6)` -> clean tightening (`has_widening == false`)!
 /// 2. `.caps` with unconditional `net_tcp_server` (`socket`) -> catches real `AF_VSOCK` widening (`arg0 = 40`)!
 #[test]
-fn docker_default_to_hardened_tightening_and_af_vsock_widening_f8() {
+fn docker_default_to_hardened_tightening_and_af_vsock_widening() {
     let docker_json = r#"{
         "defaultAction": "SCMP_ACT_ERRNO",
         "defaultErrnoRet": 1,
