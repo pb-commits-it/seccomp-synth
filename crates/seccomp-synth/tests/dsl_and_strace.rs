@@ -217,3 +217,249 @@ fn strace_and_perf_trace_learn_deterministic_hardened_caps() {
     let num_rt = parse_caps(&num_ast.to_caps_string()).expect("numeric syscall round-trips");
     assert_eq!(num_rt.rules[0].syscall, 336);
 }
+
+/// Defect 5.1 (Red -> Green): numeric hex/octal and `perf trace` W^X calls must emit W^X warnings
+/// while still enforcing `wx_safe_predicate()`.
+#[test]
+fn numeric_and_perf_wx_emit_warning() {
+    let hex_log = "100 mmap(NULL, 4096, 0x6, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x1000\n\
+                   100 mprotect(0x1000, 4096, 07) = 0\n";
+    let learned_hex =
+        learn_from_trace(Cursor::new(hex_log), LearnOptions::new(Arch::X86_64)).unwrap();
+    assert!(
+        learned_hex
+            .warnings
+            .iter()
+            .any(|w| w.contains("mmap") && w.contains("W^X")),
+        "expected mmap W^X warning on 0x6, got {:?}",
+        learned_hex.warnings
+    );
+    assert!(
+        learned_hex
+            .warnings
+            .iter()
+            .any(|w| w.contains("mprotect") && w.contains("W^X")),
+        "expected mprotect W^X warning on octal 07, got {:?}",
+        learned_hex.warnings
+    );
+    assert!(!learned_hex.audit_report.has_errors());
+
+    let perf_wx = "     0.010 ( 0.004 ms): jit/1234 mmap(addr: 0, len: 4096, prot: READ|WRITE|EXEC, flags: PRIVATE|ANONYMOUS, fd: -1, off: 0) = 0x7000\n";
+    let learned_perf =
+        learn_from_trace(Cursor::new(perf_wx), LearnOptions::new(Arch::X86_64)).unwrap();
+    assert!(
+        learned_perf
+            .warnings
+            .iter()
+            .any(|w| w.contains("mmap") && w.contains("W^X")),
+        "expected perf trace W^X warning on READ|WRITE|EXEC, got {:?}",
+        learned_perf.warnings
+    );
+}
+
+/// Defect 5.2 / Probe C (Red -> Green): balanced disjunction + `MAX_LEARNED_DISJUNCTS = 128` cap.
+#[test]
+fn reparse_25_distinct_ioctl_cmds() {
+    use seccomp_synth::trace_ingest::MAX_LEARNED_DISJUNCTS;
+    assert_eq!(MAX_LEARNED_DISJUNCTS, 128);
+
+    // 25 distinct ioctl commands -> must synthesize balanced tree and re-parse cleanly!
+    let mut log25 = String::new();
+    for i in 0..25u64 {
+        log25.push_str(&format!(
+            "100 ioctl(3</dev/tty0>, {:#x}, 0x7fff) = 0 <0.000012>\n",
+            0x6100 + i
+        ));
+    }
+    let learned25 = learn_from_trace(Cursor::new(log25), LearnOptions::new(Arch::X86_64)).unwrap();
+    let caps25 = learned25.policy.to_caps_string();
+    let reparsed25 = parse_caps(&caps25).expect("25-command ioctl .caps must re-parse cleanly");
+    assert_eq!(reparsed25.rules.len(), 1);
+    assert!(!learned25.audit_report.has_errors());
+
+    // 128 distinct ioctl commands -> still within MAX_LEARNED_DISJUNCTS, re-parses cleanly!
+    let mut log128 = String::new();
+    for i in 0..128u64 {
+        log128.push_str(&format!("100 ioctl(3, {:#x}, 0) = 0\n", 0x6200 + i));
+    }
+    let learned128 =
+        learn_from_trace(Cursor::new(log128), LearnOptions::new(Arch::X86_64)).unwrap();
+    assert!(learned128
+        .policy
+        .rules
+        .iter()
+        .any(|r| r.syscall_name == "ioctl"));
+    parse_caps(&learned128.policy.to_caps_string()).expect("128-command ioctl .caps re-parses");
+
+    // 129 distinct ioctl commands -> exceeds MAX_LEARNED_DISJUNCTS, fails closed by omitting ioctl with warning!
+    let mut log129 = String::new();
+    for i in 0..129u64 {
+        log129.push_str(&format!("100 ioctl(3, {:#x}, 0) = 0\n", 0x6200 + i));
+    }
+    let learned129 =
+        learn_from_trace(Cursor::new(log129), LearnOptions::new(Arch::X86_64)).unwrap();
+    assert!(
+        !learned129
+            .policy
+            .rules
+            .iter()
+            .any(|r| r.syscall_name == "ioctl"),
+        "129 distinct ioctl commands must fail closed by omitting ioctl"
+    );
+    assert!(learned129
+        .warnings
+        .iter()
+        .any(|w| w.contains("ioctl") && w.contains("128")));
+}
+
+#[test]
+fn auditd_seccomp_log_only_and_syscall_a0_a3() {
+    use seccomp_synth::dsl::safe_clone_predicate;
+    use seccomp_synth::trace_ingest::{learn_from_traces, TraceError};
+
+    // Verify upgraded Moby clone namespace mask (0x7E02_0000).
+    assert_eq!(
+        safe_clone_predicate(),
+        ArgExpr::MaskedEq {
+            arg: 0,
+            mask: 0x7E02_0000,
+            value: 0,
+        }
+    );
+
+    // Permissive default_action rejected upfront!
+    let bad_opts = LearnOptions::new(Arch::X86_64).with_default_action(SeccompAction::Allow);
+    assert!(matches!(
+        learn_from_trace(Cursor::new("100 read(0, \"x\", 1) = 1\n"), bad_opts),
+        Err(TraceError::PermissiveDefaultAction { .. })
+    ));
+
+    // auditd SYSCALL (a0..a3 hex) + SECCOMP (learn ONLY code=0x7ffc0000, ignore KILL/ERRNO,
+    // fail-closed on ioctl/prctl/socket seen ONLY in SECCOMP with zero register args!).
+    let auditd_log = r#"
+type=SYSCALL msg=audit(1700000000.001:1): arch=c000003e syscall=0 success=yes exit=16 a0=3 a1=7fff a2=1000 a3=0 comm="app"
+type=SYSCALL msg=audit(1700000000.002:2): arch=c000003e syscall=9 success=yes exit=4096 a0=0 a1=1000 a2=7 a3=22 comm="app"
+type=SYSCALL msg=audit(1700000000.003:3): arch=c000003e syscall=16 success=yes exit=0 a0=1 a1=5401 a2=7fff a3=0 comm="app"
+type=SYSCALL msg=audit(1700000000.004:4): arch=c000003e syscall=41 success=yes exit=4 a0=2 a1=1 a2=0 a3=0 comm="app"
+type=SYSCALL msg=audit(1700000000.005:5): arch=c000003e syscall=41 success=yes exit=5 a0=11 a1=3 a2=0 a3=0 comm="app"
+type=SYSCALL msg=audit(1700000000.006:6): arch=c00000b7 syscall=63 success=yes exit=1 a0=0 a1=0 a2=1 a3=0 comm="wrong-arch"
+type=SECCOMP msg=audit(1700000000.007:7): auid=1000 uid=1000 arch=c000003e syscall=39 compat=0 ip=0x7fff code=0x7ffc0000
+type=SECCOMP msg=audit(1700000000.008:8): auid=1000 uid=1000 arch=c000003e syscall=101 compat=0 ip=0x7fff code=0x80000000
+type=SECCOMP msg=audit(1700000000.009:9): auid=1000 uid=1000 arch=c000003e syscall=157 compat=0 ip=0x7fff code=0x7ffc0000
+"#;
+    let learned =
+        learn_from_trace(Cursor::new(auditd_log), LearnOptions::new(Arch::X86_64)).unwrap();
+    // read(0), mmap(9), ioctl(16, TCGETS), socket(41, AF_INET only; AF_PACKET=0x11 excluded!), getpid(39) learned.
+    assert!(learned
+        .policy
+        .rules
+        .iter()
+        .any(|r| r.syscall_name == "read"));
+    assert!(learned
+        .policy
+        .rules
+        .iter()
+        .any(|r| r.syscall_name == "getpid"));
+    assert!(learned
+        .policy
+        .rules
+        .iter()
+        .any(|r| r.syscall_name == "ioctl"));
+    // socket only allows AF_INET (2), NOT AF_PACKET (17)!
+    let sock_rule = learned
+        .policy
+        .rules
+        .iter()
+        .find(|r| r.syscall_name == "socket")
+        .expect("safe AF_INET socket synthesized");
+    assert_eq!(
+        sock_rule.predicate,
+        Some(ArgExpr::Cmp(ArgCmp {
+            arg: 0,
+            op: CmpOp::Eq,
+            value: 2
+        }))
+    );
+    // ptrace (code=0x80000000) ignored; prctl (157) seen ONLY via SECCOMP (no args) -> omitted fail-closed!
+    assert!(!learned
+        .policy
+        .rules
+        .iter()
+        .any(|r| r.syscall_name == "ptrace"));
+    assert!(!learned
+        .policy
+        .rules
+        .iter()
+        .any(|r| r.syscall_name == "prctl"));
+    assert!(learned.warnings.iter().any(|w| w.contains("W^X")));
+    assert!(learned
+        .warnings
+        .iter()
+        .any(|w| w.contains("AF_PACKET") || w.contains("socket")));
+    assert!(learned.warnings.iter().any(|w| w.contains("SECCOMP")));
+    assert!(!learned.audit_report.has_errors());
+
+    // Multi-trace merge: separate streams with same PID 100 must NOT mis-stitch unfinished calls!
+    let stream_a = "100 read(3, <unfinished ...>\n100 write(1, \"ok\", 2) = 2\n";
+    let stream_b = "100 <... ioctl resumed>, 0x7fff) = 0\n100 close(3) = 0\n";
+    let merged = learn_from_traces(
+        [Cursor::new(stream_a), Cursor::new(stream_b)],
+        LearnOptions::new(Arch::X86_64),
+    )
+    .unwrap();
+    assert!(merged.policy.rules.iter().any(|r| r.syscall_name == "read"));
+    assert!(merged
+        .policy
+        .rules
+        .iter()
+        .any(|r| r.syscall_name == "write"));
+    assert!(merged
+        .policy
+        .rules
+        .iter()
+        .any(|r| r.syscall_name == "close"));
+    assert!(!merged
+        .policy
+        .rules
+        .iter()
+        .any(|r| r.syscall_name == "ioctl"));
+}
+
+#[test]
+fn bundle_compression_action_checked() {
+    use seccomp_synth::ir::normalize_policy;
+
+    // A trace containing all syscalls of `safe_tty` (TCGETS, TIOCGWINSZ, FIONBIO) and `threads`
+    // (tgkill, tkill, membarrier, clone3 -> ENOSYS + clone safe mask).
+    let log = r#"
+100 ioctl(1, TCGETS, 0x7fff) = 0
+100 ioctl(1, TIOCGWINSZ, 0x7fff) = 0
+100 ioctl(1, FIONBIO, 0x7fff) = 0
+100 tgkill(100, 100, 0) = 0
+100 tkill(100, 0) = 0
+100 membarrier(0, 0) = 0
+100 clone3({flags=CLONE_THREAD}, 88) = 101
+100 read(0, "a", 1) = 1
+"#;
+    let raw = learn_from_trace(Cursor::new(log), LearnOptions::new(Arch::X86_64)).unwrap();
+    let comp = learn_from_trace(
+        Cursor::new(log),
+        LearnOptions::new(Arch::X86_64).with_compress_bundles(true),
+    )
+    .unwrap();
+
+    assert!(comp.policy.capabilities.contains(&"safe_tty".to_string()));
+    assert!(comp.policy.capabilities.contains(&"threads".to_string()));
+    assert!(
+        comp.policy.rules.len() < raw.policy.rules.len(),
+        "bundle compression should shrink explicit rules"
+    );
+    // Compression MUST be 100% lossless (identical CanonicalPolicy semantics!).
+    let raw_canon = normalize_policy(&raw.policy).unwrap();
+    let comp_canon = normalize_policy(&comp.policy).unwrap();
+    assert!(
+        comp_canon.semantic_eq(&raw_canon),
+        "bundle compression altered policy semantics!"
+    );
+    assert!(!comp.audit_report.has_errors());
+}

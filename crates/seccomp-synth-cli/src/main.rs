@@ -1,23 +1,23 @@
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use seccomp_synth::arch::Arch;
+use seccomp_synth::arch::{errno_value, Arch};
 use seccomp_synth::audit::audit_policy;
 use seccomp_synth::codegen::{
     compile_bpf_with_options, CompileError, CompileOptions, DispatchStrategy,
 };
-use seccomp_synth::dsl::{parse_caps, PolicyAst, MAX_CAPS_BYTES};
+use seccomp_synth::dsl::{parse_caps, PolicyAst, SeccompAction, MAX_CAPS_BYTES};
 use seccomp_synth::format::{decode_raw_bpf, disassemble_cbpf, emit_c_header, encode_raw_bpf};
 use seccomp_synth::ir::normalize_policy;
 use seccomp_synth::linux_exec::exec_under_filter;
 use seccomp_synth::oci::{
     compile_oci_json, import_oci_json, CapPreset, OciImportOptions, MAX_OCI_JSON_BYTES,
 };
-use seccomp_synth::trace_ingest::{learn_from_trace, LearnOptions};
+use seccomp_synth::trace_ingest::{learn_from_traces, LearnOptions};
 use seccomp_synth::vm::equiv::{
     check_all_strategies_equivalent, check_equivalence, strategy_reports_to_json,
     EquivalenceOptions, EvalTarget, MAX_EQUIV_SAMPLES,
@@ -97,17 +97,33 @@ enum Cmd {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Synthesize a minimal hardened .caps policy from a strace -f or perf trace log.
+    /// Synthesize a minimal hardened .caps or OCI JSON policy from strace -f, perf trace, or auditd logs.
     Learn {
-        /// Path to strace or perf trace log file.
-        trace: PathBuf,
+        /// One or more trace log paths (use '-' to read from stdin).
+        #[arg(required = true)]
+        traces: Vec<PathBuf>,
         /// Target Linux architecture (x86_64 or aarch64).
         #[arg(long, default_value = "x86_64")]
         arch: Arch,
         /// Optional policy name for the .caps header.
         #[arg(long)]
         name: Option<String>,
-        /// Output .caps path (writes to stdout if omitted).
+        /// Blocking fallback default_action (e.g. errno(ENOSYS), errno(EPERM), kill_process, trap).
+        #[arg(long, default_value = "errno(ENOSYS)")]
+        default_action: String,
+        /// Output policy format (caps or oci-json).
+        #[arg(long, value_enum, default_value_t = LearnFormat::Caps)]
+        format: LearnFormat,
+        /// Losslessly compress exact matching built-in capability bundles (action- and predicate-checked).
+        #[arg(long)]
+        compress_bundles: bool,
+        /// Omit socket fail-closed if ANY observed socket call had an unparsed domain.
+        #[arg(long)]
+        strict_socket: bool,
+        /// Write structured JSON learning & audit summary report to this path.
+        #[arg(long)]
+        report_json: Option<PathBuf>,
+        /// Output policy path (writes to stdout if omitted).
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -220,6 +236,12 @@ impl From<CapPresetArg> for CapPreset {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
+enum LearnFormat {
+    Caps,
+    OciJson,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum VerifyFormat {
     Text,
     Json,
@@ -292,26 +314,56 @@ fn run(cli: Cli) -> Result<ExitCode, (u8, String)> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Learn {
-            trace,
+            traces,
             arch,
             name,
+            default_action,
+            format,
+            compress_bundles,
+            strict_socket,
+            report_json,
             output,
         } => {
-            let file = File::open(&trace)
-                .map_err(|e| (1, format!("cannot open '{}': {e}", trace.display())))?;
-            let mut opts = LearnOptions::new(arch);
+            let parsed_default = parse_cli_action(&default_action)?;
+            let mut opts = LearnOptions::new(arch)
+                .with_default_action(parsed_default)
+                .with_compress_bundles(compress_bundles)
+                .with_strict_socket(strict_socket);
             if let Some(n) = name {
                 opts = opts.with_name(n);
             }
-            let learned =
-                learn_from_trace(BufReader::new(file), opts).map_err(|e| (1, e.to_string()))?;
+
+            let mut readers: Vec<Box<dyn BufRead>> = Vec::with_capacity(traces.len());
+            for trace_path in &traces {
+                if trace_path == Path::new("-") {
+                    readers.push(Box::new(BufReader::new(io::stdin())));
+                } else {
+                    let file = File::open(trace_path)
+                        .map_err(|e| (1, format!("cannot open '{}': {e}", trace_path.display())))?;
+                    readers.push(Box::new(BufReader::new(file)));
+                }
+            }
+
+            let learned = learn_from_traces(readers, opts).map_err(|e| (1, e.to_string()))?;
             for w in &learned.warnings {
                 eprintln!("warning: {w}");
             }
-            write_output(
-                output.as_deref(),
-                learned.policy.to_caps_string().as_bytes(),
-            )?;
+            if let Some(ref rpath) = report_json {
+                let summary = learned.summary_json().map_err(|e| (1, e.to_string()))?;
+                write_output(Some(rpath), summary.as_bytes())?;
+            }
+            match format {
+                LearnFormat::Caps => {
+                    write_output(
+                        output.as_deref(),
+                        learned.policy.to_caps_string().as_bytes(),
+                    )?;
+                }
+                LearnFormat::OciJson => {
+                    let json = compile_oci_json(&learned.policy).map_err(map_compile_err)?;
+                    write_output(output.as_deref(), json.as_bytes())?;
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Audit {
@@ -534,6 +586,41 @@ fn load_verify_target(
     } else {
         let ast = parse_caps(&src).map_err(|e| (1, e.to_string()))?;
         Ok(LoadedVerifyTarget::Policy(ast))
+    }
+}
+
+fn parse_cli_action(raw: &str) -> Result<SeccompAction, (u8, String)> {
+    let s = raw.trim();
+    match s {
+        "allow" => Ok(SeccompAction::Allow),
+        "log" => Ok(SeccompAction::Log),
+        "deny" => Ok(SeccompAction::Errno(1)),
+        "trap" => Ok(SeccompAction::Trap),
+        "kill_process" | "kill" => Ok(SeccompAction::KillProcess),
+        "kill_thread" => Ok(SeccompAction::KillThread),
+        _ => {
+            if let Some(inner) = s.strip_prefix("errno(").and_then(|t| t.strip_suffix(')')) {
+                let code_str = inner.trim();
+                let code = if let Some(v) = errno_value(code_str) {
+                    v
+                } else {
+                    code_str.parse::<u16>().map_err(|_| {
+                        (
+                            2,
+                            format!("invalid errno '{code_str}' in --default-action '{raw}'"),
+                        )
+                    })?
+                };
+                Ok(SeccompAction::Errno(code))
+            } else {
+                Err((
+                    2,
+                    format!(
+                        "unknown --default-action '{raw}' (expected errno(ENOSYS), errno(EPERM), trap, kill_process, or kill_thread)"
+                    ),
+                ))
+            }
+        }
     }
 }
 

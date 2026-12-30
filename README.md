@@ -22,7 +22,7 @@ Hand-authoring Linux `seccomp-bpf` filters or copying stock container JSON profi
 | Stage | Module | Guarantee |
 |---|---|---|
 | **Syscall tables & flags** | `crates/seccomp-synth/src/arch.rs` | Linux 6.8 UAPI syscall tables (`x86_64`: `373` entries through `nr 461`, `aarch64`: `317` entries through `nr 461`; raw numeric syscalls also supported) + arch-aware `O_*` / `PROT_*` / `CLONE_*` / `PR_*` / `ioctl` constants |
-| **Trace learner & `.caps` DSL** | `crates/seccomp-synth/src/trace_ingest.rs`, `crates/seccomp-synth/src/dsl.rs` | Streams `strace -f` (stitching `<unfinished ...>` / `<... resumed>` across PIDs) and `perf trace` into deterministic `.caps` policies with frequency weights and built-in safe capability bundles |
+| **Trace learner & `.caps` DSL** | `crates/seccomp-synth/src/trace_ingest.rs`, `crates/seccomp-synth/src/dsl.rs` | Streams one or more `strace -f` (`-y`/`-T`, per-stream `<unfinished ...>`/`<... resumed>` stitching), `perf trace`, and Linux `auditd` (`type=SYSCALL` `a0`..`a3` + `type=SECCOMP` `SECCOMP_RET_LOG`-only) logs into minimal hardened `.caps` or OCI JSON policies with balanced disjunctions (capped fail-closed at `128`), safe `socket` domain allowlisting, Moby `0x7E02_0000` `clone` masks, lossless action-checked `--compress-bundles`, and built-in audit self-checks |
 | **Canonical Policy IR** | `crates/seccomp-synth/src/ir.rs` | Semantics-preserving NNF normalizer (`CanonicalPolicy`): De Morgan negation pushdown, exact 64-bit `0`/`u64::MAX` & bitmask folding, syntactic complement reduction, fixpoint adjacent same-action coalescing (capped at `512` nodes), and trailing default-action elimination |
 | **64-bit Static & Escape-Graph Auditor** | `crates/seccomp-synth/src/audit.rs`, `crates/seccomp-synth/src/audit/graph.rs` | Sound `u64` interval `[lo, hi]` + known-bits (`tnum`) reduced domain with 64-bit disjoint cube subtraction and convex-hull over-approximation above `512` cubes: enforces `16` static audit rules (`SSA001`–`SSA016`, including fail-closed work-budget exhaustion `SSA016` at `1,000,000` cube ops) **plus** `6` composite container escape-graph co-reachability exposure chains (`SEG001`–`SEG006`) with verified 64-bit register witnesses and rich SARIF v2.1.0 output (`runs[0].graphs`, `relatedLocations`, `ruleIndex`, `security-severity`, host-free FNV-1a `partialFingerprints`) |
 | **BST cBPF Codegen, VM & Differential Tester** | `crates/seccomp-synth/src/codegen.rs`, `crates/seccomp-synth/src/vm.rs`, `crates/seccomp-synth/src/vm/equiv.rs` | Hardwired `AUDIT_ARCH` prologue (plus `__X32_SYSCALL_BIT` guard on `x86_64`; `aarch64` checks `AUDIT_ARCH_AARCH64` only) -> `SECCOMP_RET_KILL_PROCESS`, interval-coalescing balanced BST + call-frequency weighted Optimal BST DP, exact 64-bit `(hi32, lo32)` predicates, reverse-order DAG emission with automatic `>255` `BPF_JA` trampolines, strict `BPF_MAXINSNS = 4096` verifier + pure-Rust cBPF interpreter, and multi-arch (`x86_64` + `aarch64`) differential VM equivalence testing (`seccomp-synth verify`: ABI guards, `instruction_pointer` & 64-bit high-word sweeps, seeded `SplitMix64` probes; exit `0` = no counterexample found in `N` probes) |
@@ -31,8 +31,8 @@ Hand-authoring Linux `seccomp-bpf` filters or copying stock container JSON profi
 ## Quickstart
 
 ```bash
-# 1. Learn a hardened .caps draft from a real strace -f log, or import an existing Docker/OCI seccomp.json
-seccomp-synth learn app.strace --arch x86_64 --name worker -o worker.caps
+# 1. Learn a hardened .caps (or OCI JSON) draft from strace -f, perf trace, or auditd logs, or import an existing Docker/OCI seccomp.json
+seccomp-synth learn app1.strace app2.audit --arch x86_64 --name worker --compress-bundles -o worker.caps
 seccomp-synth import seccomp.json --arch x86_64 --cap-preset docker-default --canonical -o docker.caps
 
 # 2. Audit a .caps manifest or OCI seccomp.json across SSA001-SSA016 + escape-graph SEG001-SEG006 (SARIF v2.1.0)
@@ -72,7 +72,7 @@ policy "http-worker" {
 }
 ```
 
-`base_runtime` and `threads` expand to W^X `mmap`/`mprotect` (`(arg2 & PROT_WRITE) == 0 || (arg2 & PROT_EXEC) == 0`), `errno(ENOSYS) syscall clone3`, and `allow syscall clone where (arg0 & (CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET)) == 0`.
+`base_runtime` and `threads` expand to W^X `mmap`/`mprotect` (`(arg2 & PROT_WRITE) == 0 || (arg2 & PROT_EXEC) == 0`), `errno(ENOSYS) syscall clone3`, and `allow syscall clone where (arg0 & 0x7e020000) == 0` (Moby's full unprivileged namespace mask: `CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET`).
 
 ### OCI `seccomp.json` Import Notes, Asymmetries & Divergences
 

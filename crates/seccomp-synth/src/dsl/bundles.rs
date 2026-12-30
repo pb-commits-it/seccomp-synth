@@ -39,10 +39,17 @@ pub fn wx_safe_predicate() -> ArgExpr {
     )
 }
 
-/// Safe `clone(2)` predicate forbidding user/mount/pid/net namespace creation.
+/// Safe `clone(2)` predicate forbidding unprivileged namespace creation
+/// (`CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET` = `0x7E02_0000`, matching Moby's default mask).
 pub fn safe_clone_predicate() -> ArgExpr {
-    // CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWNET
-    let mask = 0x1000_0000 | 0x0002_0000 | 0x2000_0000 | 0x4000_0000;
+    // CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET
+    let mask = 0x0002_0000
+        | 0x0200_0000
+        | 0x0400_0000
+        | 0x0800_0000
+        | 0x1000_0000
+        | 0x2000_0000
+        | 0x4000_0000;
     ArgExpr::MaskedEq {
         arg: 0,
         mask,

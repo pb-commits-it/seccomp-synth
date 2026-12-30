@@ -589,3 +589,103 @@ fn cli_verify_multi_arch_pass_fail_import_flags_and_invalid_json() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_learn_v02_multi_trace_oci_json_bundle_compression_and_permissive_rejection() {
+    let tmp = std::env::temp_dir().join(format!(
+        "seccomp-synth-learn-v02-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let t1 = tmp.join("t1.strace");
+    let t2 = tmp.join("t2.audit");
+    std::fs::write(
+        &t1,
+        "100 ioctl(1, TCGETS, 0x7fff) = 0\n\
+         100 ioctl(1, TIOCGWINSZ, 0x7fff) = 0\n\
+         100 ioctl(1, FIONBIO, 0x7fff) = 0\n\
+         100 socket(AF_INET, SOCK_STREAM, 0) = 4\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &t2,
+        "type=SYSCALL msg=audit(1700000000.001:1): arch=c000003e syscall=0 success=yes exit=1 a0=0 a1=0 a2=1 a3=0\n\
+         type=SECCOMP msg=audit(1700000000.002:2): arch=c000003e syscall=39 code=0x7ffc0000\n",
+    )
+    .unwrap();
+
+    // 1. Multi-trace learn with --compress-bundles and --report-json -> .caps
+    let caps_out = tmp.join("compressed.caps");
+    let report_out = tmp.join("learn_report.json");
+    let l1 = Command::new(cli_bin())
+        .args([
+            "learn",
+            t1.to_str().unwrap(),
+            t2.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--compress-bundles",
+            "--report-json",
+            report_out.to_str().unwrap(),
+            "-o",
+            caps_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(l1.status.success(), "multi-trace learn failed: {:?}", l1);
+    let caps_text = std::fs::read_to_string(&caps_out).unwrap();
+    assert!(caps_text.contains("use capability safe_tty;"));
+    let report_v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&report_out).unwrap()).unwrap();
+    assert_eq!(report_v["parsed_events"], 6);
+    assert_eq!(
+        report_v["audit_report"]["findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 2. Direct --format oci-json export
+    let oci_out = tmp.join("learned.json");
+    let l2 = Command::new(cli_bin())
+        .args([
+            "learn",
+            t1.to_str().unwrap(),
+            t2.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--format",
+            "oci-json",
+            "-o",
+            oci_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        l2.status.success(),
+        "learn --format oci-json failed: {:?}",
+        l2
+    );
+    let oci_v: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&oci_out).unwrap()).unwrap();
+    assert_eq!(oci_v["defaultAction"], "SCMP_ACT_ERRNO");
+    assert_eq!(oci_v["defaultErrnoRet"], 38);
+
+    // 3. Permissive --default-action allow MUST fail closed with exit 1!
+    let bad_def = Command::new(cli_bin())
+        .args([
+            "learn",
+            t1.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--default-action",
+            "allow",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_def.status.code(), Some(1));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -38,6 +38,10 @@ pub use crate::oci::{
     import_oci_seccomp, CapPreset, ImportedOciPolicy, OciArchMap, OciFilterCond, OciImportError,
     OciImportOptions, OciImportWarning, OciSeccomp, MAX_OCI_JSON_BYTES,
 };
+pub use crate::trace_ingest::{
+    learn_from_trace, learn_from_traces, LearnOptions, LearnedTrace, TraceError,
+    MAX_LEARNED_DISJUNCTS,
+};
 pub use crate::vm::{
     check_all_strategies_equivalent, check_equivalence, decode_kernel_seccomp_action, eval_cbpf,
     reference_spec_eval, verify_cbpf, EquivalenceCounterexample, EquivalenceError,

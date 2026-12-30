@@ -130,6 +130,8 @@ pub fn flag_value(arch: Arch, name: &str) -> Option<u64> {
         "AF_INET" => Some(2),
         "AF_INET6" => Some(10),
         "AF_NETLINK" => Some(16),
+        "AF_PACKET" => Some(17),
+        "AF_VSOCK" => Some(40),
         "SOCK_STREAM" => Some(1),
         "SOCK_DGRAM" => Some(2),
         "SOCK_RAW" => Some(3),
