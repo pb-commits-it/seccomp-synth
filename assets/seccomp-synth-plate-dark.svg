@@ -1,0 +1,208 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-labelledby="title desc">
+  <title id="title">seccomp-synth architecture and O(log N) BST vs O(N) linear benchmark plate (dark)</title>
+  <desc id="desc">Compiler pipeline from strace and .caps manifests through 64-bit interval auditor and balanced BST cBPF codegen to Linux seccomp(2), plus measured worst-case cBPF instruction scaling from 10 to 300 syscalls.</desc>
+  <defs>
+    <pattern id="grid-dark" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#E9E6DD" stroke-opacity="0.05" stroke-width="1"/>
+    </pattern>
+    <marker id="arr-ink-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#E9E6DD"/>
+    </marker>
+    <marker id="arr-blue-d" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#6D9BFF"/>
+    </marker>
+    <style>
+      .serif { font-family: Georgia, 'Times New Roman', serif; }
+      .sans { font-family: system-ui, -apple-system, 'Segoe UI', sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="720" fill="#0A1834"/>
+  <rect width="1200" height="720" fill="url(#grid-dark)"/>
+  <rect x="20" y="20" width="1160" height="680" fill="none" stroke="#2D4A7C" stroke-width="1.25"/>
+
+  <!-- Title Block -->
+  <line x1="20" y1="92" x2="1180" y2="92" stroke="#2D4A7C" stroke-width="1"/>
+  <text x="40" y="56" class="serif" font-size="32" fill="#E9E6DD">seccomp-synth</text>
+  <text x="40" y="78" class="sans" font-size="13.5" fill="#A4B0C8">Syscall-Trace &amp; Capability-Manifest to seccomp-bpf Compiler · Pure Rust · Zero libseccomp</text>
+
+  <line x1="744" y1="20" x2="744" y2="92" stroke="#223862" stroke-width="1"/>
+  <line x1="900" y1="20" x2="900" y2="92" stroke="#223862" stroke-width="1"/>
+  <line x1="1056" y1="20" x2="1056" y2="92" stroke="#223862" stroke-width="1"/>
+  <text x="758" y="42" class="mono" font-size="10" fill="#A4B0C8">TARGETS</text>
+  <text x="758" y="64" class="mono" font-size="12.5" font-weight="600" fill="#E9E6DD">x86_64 · aarch64</text>
+  <text x="758" y="80" class="mono" font-size="10" fill="#A4B0C8">373 / 317 syscalls</text>
+
+  <text x="914" y="42" class="mono" font-size="10" fill="#A4B0C8">MEASURED ON</text>
+  <text x="914" y="64" class="mono" font-size="12.5" font-weight="600" fill="#E9E6DD">Linux x86_64</text>
+  <text x="914" y="80" class="mono" font-size="10" fill="#A4B0C8">rustc 1.85.0 · CPU</text>
+
+  <text x="1070" y="42" class="mono" font-size="10" fill="#A4B0C8">SHEET · REV</text>
+  <text x="1070" y="64" class="mono" font-size="12.5" font-weight="600" fill="#E9E6DD">01 · v0.1.0</text>
+  <text x="1070" y="80" class="mono" font-size="10" fill="#A4B0C8">pb-commits-it</text>
+
+  <!-- Section 1: Architecture & Trust Boundary -->
+  <text x="40" y="116" class="mono" font-size="11" font-weight="600" letter-spacing="0.08em" fill="#6D9BFF">01 / COMPILER PIPELINE &amp; KERNEL TRUST BOUNDARY</text>
+
+  <!-- Box 1 -->
+  <rect x="40" y="130" width="240" height="122" fill="#102247" stroke="#2D4A7C" stroke-width="1"/>
+  <rect x="40" y="130" width="240" height="24" fill="#18305E"/>
+  <text x="52" y="146" class="mono" font-size="11" font-weight="600" fill="#E9E6DD">1. TRACE &amp; .CAPS INGEST</text>
+  <text x="52" y="174" class="sans" font-size="12.5" font-weight="600" fill="#E9E6DD">strace -f / perf trace</text>
+  <text x="52" y="192" class="mono" font-size="10.5" fill="#A4B0C8">stitched unfinished/resumed</text>
+  <text x="52" y="210" class="mono" font-size="10.5" fill="#A4B0C8">frequency weights + 64b flags</text>
+  <text x="52" y="236" class="mono" font-size="10.5" fill="#6D9BFF">→ PolicyAst (4 MiB / depth 64)</text>
+
+  <line x1="280" y1="191" x2="306" y2="191" stroke="#E9E6DD" stroke-width="1.25" marker-end="url(#arr-ink-d)"/>
+
+  <!-- Box 2 -->
+  <rect x="310" y="130" width="250" height="122" fill="#102247" stroke="#2D4A7C" stroke-width="1"/>
+  <rect x="310" y="130" width="250" height="24" fill="#18305E"/>
+  <text x="322" y="146" class="mono" font-size="11" font-weight="600" fill="#E9E6DD">2. 64-BIT STATIC AUDITOR</text>
+  <text x="322" y="174" class="sans" font-size="12.5" font-weight="600" fill="#E9E6DD">tnum + [lo, hi] Cube Prover</text>
+  <text x="322" y="192" class="mono" font-size="10.5" fill="#A4B0C8">SSA001–002 dead / shadowed</text>
+  <text x="322" y="210" class="mono" font-size="10.5" fill="#A4B0C8">SSA003–015 escapes · SSA016</text>
+  <text x="322" y="236" class="mono" font-size="10.5" fill="#EE5C40">→ text · JSON · SARIF 2.1.0</text>
+
+  <line x1="560" y1="191" x2="586" y2="191" stroke="#E9E6DD" stroke-width="1.25" marker-end="url(#arr-ink-d)"/>
+
+  <!-- Box 3 -->
+  <rect x="590" y="130" width="260" height="122" fill="#102247" stroke="#6D9BFF" stroke-width="1.4"/>
+  <rect x="590" y="130" width="260" height="24" fill="#1F3FA8"/>
+  <text x="602" y="146" class="mono" font-size="11" font-weight="600" fill="#E9E6DD">3. BST CODEGEN &amp; cBPF VM</text>
+  <text x="602" y="174" class="sans" font-size="12.5" font-weight="600" fill="#E9E6DD">Interval BST + Optimal DP</text>
+  <text x="602" y="192" class="mono" font-size="10.5" fill="#A4B0C8">hi32/lo32 64-bit arg checks</text>
+  <text x="602" y="210" class="mono" font-size="10.5" fill="#A4B0C8">reverse DAG + &gt;255 BPF_JA</text>
+  <text x="602" y="236" class="mono" font-size="10.5" fill="#6D9BFF">→ verify_cbpf (≤4096 insns)</text>
+
+  <!-- Dashed Kernel Trust Boundary -->
+  <line x1="874" y1="112" x2="874" y2="294" stroke="#6D9BFF" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="866" y="122" text-anchor="end" class="mono" font-size="9.5" fill="#A4B0C8">USER SPACE</text>
+  <text x="882" y="122" class="mono" font-size="9.5" font-weight="600" fill="#6D9BFF">LINUX KERNEL</text>
+
+  <line x1="850" y1="191" x2="894" y2="191" stroke="#6D9BFF" stroke-width="1.5" marker-end="url(#arr-blue-d)"/>
+
+  <!-- Box 4 -->
+  <rect x="898" y="130" width="262" height="122" fill="#132852" stroke="#EE5C40" stroke-width="1.25"/>
+  <rect x="898" y="130" width="262" height="24" fill="#EE5C40"/>
+  <text x="910" y="146" class="mono" font-size="11" font-weight="600" fill="#0A1834">4. HARDWIRED PROLOGUE + EXEC</text>
+  <text x="910" y="174" class="mono" font-size="11" font-weight="600" fill="#E9E6DD">arch != target → KILL_PROCESS</text>
+  <text x="910" y="192" class="mono" font-size="11" font-weight="600" fill="#E9E6DD">nr &gt;= 0x40000000 → KILL_PROC</text>
+  <text x="910" y="212" class="mono" font-size="10.5" fill="#A4B0C8">PR_SET_NO_NEW_PRIVS + seccomp</text>
+  <text x="910" y="236" class="mono" font-size="10.5" fill="#E9E6DD">raw .bpf · C header · OCI JSON</text>
+
+  <!-- Callout Strip -->
+  <rect x="40" y="264" width="1120" height="30" fill="#102247" stroke="#223862" stroke-width="1"/>
+  <text x="54" y="283" class="mono" font-size="10.5" fill="#EE5C40" font-weight="600">KERNEL TRAPS CLOSED:</text>
+  <text x="206" y="283" class="mono" font-size="10.5" fill="#E9E6DD">clone3(2) user-ptr → ENOSYS fallback to clone(2)   ·   ioctl(TIOCSTI) 0x1_0000_5412 32b truncation   ·   OCI fail-closed exit 2</text>
+
+  <line x1="20" y1="308" x2="1180" y2="308" stroke="#2D4A7C" stroke-width="1"/>
+
+  <!-- Section 2 & 3 -->
+  <text x="40" y="332" class="mono" font-size="11" font-weight="600" letter-spacing="0.08em" fill="#6D9BFF">02 / WORST-CASE EXECUTED cBPF INSTRUCTIONS VS. SYSCALL COUNT (EXACT verify_cbpf DAG)</text>
+  <text x="744" y="332" class="mono" font-size="11" font-weight="600" letter-spacing="0.08em" fill="#6D9BFF">03 / MEASURED CPU &amp; KERNEL LEDGER</text>
+
+  <!-- Plot Panel -->
+  <rect x="40" y="344" width="684" height="336" fill="#0E1F40" stroke="#223862" stroke-width="1"/>
+  <line x1="104" y1="378" x2="692" y2="378" stroke="#223862" stroke-width="0.75" stroke-dasharray="3 3"/>
+  <line x1="104" y1="440" x2="692" y2="440" stroke="#223862" stroke-width="0.75" stroke-dasharray="3 3"/>
+  <line x1="104" y1="502" x2="692" y2="502" stroke="#223862" stroke-width="0.75" stroke-dasharray="3 3"/>
+  <line x1="104" y1="564" x2="692" y2="564" stroke="#223862" stroke-width="0.75" stroke-dasharray="3 3"/>
+  <line x1="104" y1="626" x2="692" y2="626" stroke="#E9E6DD" stroke-width="1.2"/>
+  <line x1="104" y1="374" x2="104" y2="626" stroke="#E9E6DD" stroke-width="1.2"/>
+
+  <text x="95" y="382" text-anchor="end" class="mono" font-size="10.5" fill="#A4B0C8">320</text>
+  <text x="95" y="444" text-anchor="end" class="mono" font-size="10.5" fill="#A4B0C8">240</text>
+  <text x="95" y="506" text-anchor="end" class="mono" font-size="10.5" fill="#A4B0C8">160</text>
+  <text x="95" y="568" text-anchor="end" class="mono" font-size="10.5" fill="#A4B0C8">80</text>
+  <text x="95" y="630" text-anchor="end" class="mono" font-size="10.5" fill="#A4B0C8">0</text>
+  <text x="60" y="504" text-anchor="middle" transform="rotate(-90 60 504)" class="mono" font-size="10.5" fill="#E9E6DD">Executed cBPF insns (worst case)</text>
+
+  <text x="100" y="644" text-anchor="end" class="mono" font-size="10.5" fill="#A4B0C8">0</text>
+  <text x="126" y="644" text-anchor="middle" class="mono" font-size="10.5" fill="#A4B0C8">10</text>
+  <text x="182" y="644" text-anchor="middle" class="mono" font-size="10.5" fill="#A4B0C8">40</text>
+  <text x="261" y="644" text-anchor="middle" class="mono" font-size="10.5" fill="#E9E6DD" font-weight="600">80</text>
+  <text x="418" y="644" text-anchor="middle" class="mono" font-size="10.5" fill="#A4B0C8">160</text>
+  <text x="692" y="644" text-anchor="middle" class="mono" font-size="10.5" fill="#E9E6DD" font-weight="600">300</text>
+  <text x="398" y="667" text-anchor="middle" class="mono" font-size="10.5" fill="#E9E6DD">Permitted non-adjacent syscalls (N) · x86_64 sparse profiles</text>
+
+  <polygon points="123.6,626 123.6,619.0 182.4,617.5 260.8,616.7 417.6,615.9 692.0,614.4 692.0,626" fill="#6D9BFF" fill-opacity="0.18"/>
+
+  <polyline fill="none" stroke="#EE5C40" stroke-width="2.4" stroke-dasharray="7 4" points="123.6,614.4 182.4,591.1 260.8,560.1 417.6,498.1 692.0,389.6"/>
+  <circle cx="123.6" cy="614.4" r="4" fill="#0A1834" stroke="#EE5C40" stroke-width="2"/>
+  <circle cx="182.4" cy="591.1" r="4" fill="#0A1834" stroke="#EE5C40" stroke-width="2"/>
+  <circle cx="260.8" cy="560.1" r="4.5" fill="#0A1834" stroke="#EE5C40" stroke-width="2.2"/>
+  <circle cx="417.6" cy="498.1" r="4" fill="#0A1834" stroke="#EE5C40" stroke-width="2"/>
+  <circle cx="692.0" cy="389.6" r="5" fill="#EE5C40"/>
+
+  <polyline fill="none" stroke="#6D9BFF" stroke-width="2.8" points="123.6,619.0 182.4,617.5 260.8,616.7 417.6,615.9 692.0,614.4"/>
+  <circle cx="123.6" cy="619.0" r="3.8" fill="#6D9BFF"/>
+  <circle cx="182.4" cy="617.5" r="3.8" fill="#6D9BFF"/>
+  <circle cx="260.8" cy="616.7" r="4.5" fill="#6D9BFF"/>
+  <circle cx="417.6" cy="615.9" r="3.8" fill="#6D9BFF"/>
+  <circle cx="692.0" cy="614.4" r="5" fill="#6D9BFF"/>
+
+  <text x="255" y="548" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#EE5C40">85 insns</text>
+  <text x="410" y="486" text-anchor="end" class="mono" font-size="10.5" fill="#EE5C40">165</text>
+  <text x="684" y="374" text-anchor="end" class="mono" font-size="11" font-weight="600" fill="#EE5C40">305 insns (Linear)</text>
+
+  <text x="261" y="605" text-anchor="middle" class="mono" font-size="10.5" font-weight="600" fill="#6D9BFF">12</text>
+  <text x="418" y="604" text-anchor="middle" class="mono" font-size="10.5" fill="#6D9BFF">13</text>
+  <text x="684" y="601" text-anchor="end" class="mono" font-size="11" font-weight="600" fill="#6D9BFF">15 insns (BST)</text>
+
+  <line x1="658" y1="406" x2="658" y2="594" stroke="#A4B0C8" stroke-width="1" stroke-dasharray="2 2"/>
+  <rect x="480" y="488" width="168" height="40" fill="#0A1834" stroke="#6D9BFF" stroke-width="1"/>
+  <text x="564" y="505" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#6D9BFF">20.33× reduction</text>
+  <text x="564" y="521" text-anchor="middle" class="mono" font-size="9.5" fill="#A4B0C8">7.08× at N=80 (12 vs 85)</text>
+
+  <rect x="120" y="362" width="318" height="68" fill="#0A1834" stroke="#223862" stroke-width="1"/>
+  <line x1="132" y1="382" x2="162" y2="382" stroke="#EE5C40" stroke-width="2.4" stroke-dasharray="7 4"/>
+  <text x="170" y="386" class="mono" font-size="10.5" fill="#E9E6DD">Linear O(N) chain (N + 5)</text>
+  <line x1="132" y1="402" x2="162" y2="402" stroke="#6D9BFF" stroke-width="2.8"/>
+  <text x="170" y="406" class="mono" font-size="10.5" fill="#E9E6DD">Balanced BST O(log₂ N)</text>
+  <text x="132" y="421" class="mono" font-size="9.5" fill="#A4B0C8">Optimal DP hot path: 7–8 insns across N=10..300</text>
+
+  <!-- Measured Evidence Ledger -->
+  <rect x="744" y="344" width="416" height="336" fill="#0E1F40" stroke="#223862" stroke-width="1"/>
+  <rect x="744" y="344" width="416" height="28" fill="#18305E"/>
+  <text x="758" y="362" class="mono" font-size="10.5" font-weight="600" fill="#E9E6DD">METRIC (Linux x86_64 · CPU)</text>
+  <text x="1146" y="362" text-anchor="end" class="mono" font-size="10.5" font-weight="600" fill="#E9E6DD">MEASURED</text>
+
+  <g class="mono" font-size="11">
+    <text x="758" y="394" fill="#A4B0C8">cBPF VM N=80 (BST / Lin)</text>
+    <text x="1146" y="394" text-anchor="end" font-weight="600" fill="#6D9BFF">38.9 / 379.0 ns (9.7×)</text>
+    <line x1="756" y1="406" x2="1148" y2="406" stroke="#223862" stroke-width="0.75"/>
+
+    <text x="758" y="428" fill="#A4B0C8">cBPF VM N=300 (BST / Lin)</text>
+    <text x="1146" y="428" text-anchor="end" font-weight="600" fill="#6D9BFF">47.3 / 1,135 ns (24.0×)</text>
+    <line x1="756" y1="440" x2="1148" y2="440" stroke="#223862" stroke-width="0.75"/>
+
+    <text x="758" y="462" fill="#A4B0C8">Optimal BST hot (N=300)</text>
+    <text x="1146" y="462" text-anchor="end" font-weight="600" fill="#6D9BFF">24.4 ns (46.4× vs Lin)</text>
+    <line x1="756" y1="474" x2="1148" y2="474" stroke="#223862" stroke-width="0.75"/>
+
+    <text x="758" y="496" fill="#A4B0C8">Predicated N=300 tail (JIT)</text>
+    <text x="1146" y="496" text-anchor="end" font-weight="600" fill="#E9E6DD">16 vs 314 insns (19.6×)</text>
+    <line x1="756" y1="508" x2="1148" y2="508" stroke="#223862" stroke-width="0.75"/>
+
+    <text x="758" y="530" fill="#A4B0C8">Proptest Equivalence</text>
+    <text x="1146" y="530" text-anchor="end" font-weight="600" fill="#E9E6DD">50,000 / 50,000 (0 diff)</text>
+    <line x1="756" y1="542" x2="1148" y2="542" stroke="#223862" stroke-width="0.75"/>
+
+    <text x="758" y="564" fill="#A4B0C8">Live Kernel Escape Probes</text>
+    <text x="1146" y="564" text-anchor="end" font-weight="600" fill="#EE5C40">11 / 11 blocked</text>
+    <line x1="756" y1="576" x2="1148" y2="576" stroke="#223862" stroke-width="0.75"/>
+
+    <text x="758" y="598" fill="#A4B0C8">Sandboxed Workloads</text>
+    <text x="1146" y="598" text-anchor="end" font-weight="600" fill="#E9E6DD">Python3 threads + HTTP</text>
+    <line x1="756" y1="610" x2="1148" y2="610" stroke="#223862" stroke-width="0.75"/>
+
+    <text x="758" y="632" fill="#A4B0C8">Static Audit Rules</text>
+    <text x="1146" y="632" text-anchor="end" font-weight="600" fill="#E9E6DD">16 / 16 (SSA001–SSA016)</text>
+    <line x1="756" y1="644" x2="1148" y2="644" stroke="#223862" stroke-width="0.75"/>
+
+    <text x="758" y="666" fill="#A4B0C8">GPU · C Dependencies</text>
+    <text x="1146" y="666" text-anchor="end" fill="#A4B0C8">not measured · 0 C deps</text>
+  </g>
+</svg>
