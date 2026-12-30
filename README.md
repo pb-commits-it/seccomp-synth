@@ -23,6 +23,7 @@ Hand-authoring Linux `seccomp-bpf` filters or copying stock container JSON profi
 |---|---|---|
 | **Syscall tables & flags** | `crates/seccomp-synth/src/arch.rs` | Linux 6.8 UAPI syscall tables (`x86_64`: `373` entries through `nr 461`, `aarch64`: `317` entries through `nr 461`; raw numeric syscalls also supported) + arch-aware `O_*` / `PROT_*` / `CLONE_*` / `PR_*` / `ioctl` constants |
 | **Trace learner & `.caps` DSL** | `crates/seccomp-synth/src/trace_ingest.rs`, `crates/seccomp-synth/src/dsl.rs` | Streams `strace -f` (stitching `<unfinished ...>` / `<... resumed>` across PIDs) and `perf trace` into deterministic `.caps` policies with frequency weights and built-in safe capability bundles |
+| **Canonical Policy IR** | `crates/seccomp-synth/src/ir.rs` | Semantics-preserving NNF normalizer (`CanonicalPolicy`): De Morgan negation pushdown, exact 64-bit `0`/`u64::MAX` & bitmask folding, syntactic complement reduction, fixpoint adjacent same-action coalescing (capped at `512` nodes), and trailing default-action elimination |
 | **64-bit Static Auditor** | `crates/seccomp-synth/src/audit.rs` | Sound `u64` interval `[lo, hi]` + known-bits (`tnum`) reduced domain with 64-bit disjoint cube subtraction and convex-hull over-approximation above `512` cubes: enforces `16` static audit rules (`SSA001`–`SSA016`) covering dead (`SSA001`) and shadowed (`SSA002`) rules, `13` kernel-escape vector classes (`SSA003`–`SSA015`), and fail-closed work-budget exhaustion (`SSA016`, `High` severity at `1,000,000` cube ops) with text, JSON, and SARIF v2.1.0 output |
 | **BST cBPF Codegen & VM** | `crates/seccomp-synth/src/codegen.rs`, `crates/seccomp-synth/src/vm.rs` | Hardwired `AUDIT_ARCH` prologue (plus `__X32_SYSCALL_BIT` guard on `x86_64`; `aarch64` checks `AUDIT_ARCH_AARCH64` only) -> `SECCOMP_RET_KILL_PROCESS`, interval-coalescing balanced BST + call-frequency weighted Optimal BST DP, exact 64-bit `(hi32, lo32)` predicates, reverse-order DAG emission with automatic `>255` `BPF_JA` trampolines, strict `BPF_MAXINSNS = 4096` verifier + pure-Rust cBPF interpreter |
 | **Emitters & Live Runner** | `crates/seccomp-synth/src/format.rs`, `crates/seccomp-synth/src/oci.rs`, `crates/seccomp-synth/src/linux_exec.rs` | Raw 8-byte LE `.bpf`, standalone C header, annotated disassembler, **fail-closed** OCI `LinuxSeccomp` JSON (exits `2` rather than silently approximating unrepresentable predicates), and Linux `PR_SET_NO_NEW_PRIVS` + `SECCOMP_SET_MODE_FILTER` `exec` |
@@ -36,8 +37,8 @@ seccomp-synth learn app.strace --arch x86_64 --name worker -o worker.caps
 # 2. Audit across all 16 rules (SSA001-SSA016, SARIF v2.1.0)
 seccomp-synth audit worker.caps --format sarif --deny-warnings
 
-# 3. Compile to verified raw cBPF, C header, or fail-closed OCI seccomp.json
-seccomp-synth compile worker.caps --format raw-bpf  -o worker.bpf
+# 3. Compile to verified raw cBPF (optionally via --canonical IR), C header, or fail-closed OCI seccomp.json
+seccomp-synth compile worker.caps --canonical --format raw-bpf  -o worker.bpf
 seccomp-synth compile worker.caps --format c-header -o worker_filter.h
 seccomp-synth compile worker.caps --format oci-json -o seccomp.json
 

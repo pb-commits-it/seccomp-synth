@@ -26,23 +26,17 @@ fn bench_cbpf_vm_dispatch(c: &mut Criterion) {
         let policy = sparse_policy(n);
         let bst = compile_bpf_with_options(
             &policy,
-            CompileOptions {
-                strategy: DispatchStrategy::BalancedBst,
-            },
+            CompileOptions::with_strategy(DispatchStrategy::BalancedBst),
         )
         .unwrap();
         let opt = compile_bpf_with_options(
             &policy,
-            CompileOptions {
-                strategy: DispatchStrategy::WeightedOptimalBst,
-            },
+            CompileOptions::with_strategy(DispatchStrategy::WeightedOptimalBst),
         )
         .unwrap();
         let lin = compile_bpf_with_options(
             &policy,
-            CompileOptions {
-                strategy: DispatchStrategy::Linear,
-            },
+            CompileOptions::with_strategy(DispatchStrategy::Linear),
         )
         .unwrap();
 

@@ -259,9 +259,7 @@ fn inserts_bpf_ja_trampolines_above_255_insns_and_bounds_bst_depth() {
     let p80 = parse_caps(&profile80).unwrap();
     let bst = compile_bpf_with_options(
         &p80,
-        CompileOptions {
-            strategy: DispatchStrategy::BalancedBst,
-        },
+        CompileOptions::with_strategy(DispatchStrategy::BalancedBst),
     )
     .unwrap();
     let lin = compile_bpf_linear(&p80).unwrap();
@@ -293,16 +291,12 @@ fn weighted_optimal_bst_shortens_hot_syscall_path_and_verifier_rejects_malformed
     let policy = parse_caps(&src).unwrap();
     let balanced = compile_bpf_with_options(
         &policy,
-        CompileOptions {
-            strategy: DispatchStrategy::BalancedBst,
-        },
+        CompileOptions::with_strategy(DispatchStrategy::BalancedBst),
     )
     .unwrap();
     let weighted = compile_bpf_with_options(
         &policy,
-        CompileOptions {
-            strategy: DispatchStrategy::WeightedOptimalBst,
-        },
+        CompileOptions::with_strategy(DispatchStrategy::WeightedOptimalBst),
     )
     .unwrap();
 

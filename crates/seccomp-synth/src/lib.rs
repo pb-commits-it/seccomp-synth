@@ -11,6 +11,7 @@ pub mod audit;
 pub mod codegen;
 pub mod dsl;
 pub mod format;
+pub mod ir;
 pub mod linux_exec;
 pub mod oci;
 pub mod trace_ingest;
@@ -22,11 +23,14 @@ pub use crate::audit::{
     AUDIT_RULE_IDS,
 };
 pub use crate::codegen::{
-    compile_bpf, compile_bpf_linear, compile_bpf_with_options, measure_dispatch_metrics,
-    CompileError, CompileOptions, DispatchMetrics, DispatchStrategy,
+    compile_bpf, compile_bpf_linear, compile_bpf_with_options, compile_canonical_bpf,
+    measure_dispatch_metrics, CompileError, CompileOptions, DispatchMetrics, DispatchStrategy,
 };
 pub use crate::dsl::{parse_caps, PolicyAst, PolicyRule, SeccompAction};
 pub use crate::format::{decode_raw_bpf, disassemble_cbpf, emit_c_header, encode_raw_bpf};
+pub use crate::ir::{
+    normalize_policy, CanonicalExpr, CanonicalPolicy, CanonicalRule, MAX_CANONICAL_RULE_EXPR_NODES,
+};
 pub use crate::linux_exec::{exec_under_filter, install_seccomp_filter, ExecError};
 pub use crate::oci::{compile_oci_json, compile_oci_seccomp, OciSeccomp};
 pub use crate::vm::{eval_cbpf, reference_spec_eval, verify_cbpf, VerifyError, VerifyStats};

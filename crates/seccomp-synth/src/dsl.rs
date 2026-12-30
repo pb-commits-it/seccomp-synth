@@ -150,7 +150,7 @@ impl fmt::Display for SeccompAction {
 }
 
 /// 64-bit unsigned scalar comparison operator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CmpOp {
     /// `==`
     Eq,
@@ -180,7 +180,7 @@ impl fmt::Display for CmpOp {
 }
 
 /// Scalar 64-bit comparison against syscall register `args[arg]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ArgCmp {
     /// Argument index (`0..=5`).
     pub arg: u8,
@@ -245,8 +245,10 @@ impl ArgExpr {
     }
 }
 
-impl fmt::Display for ArgExpr {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl ArgExpr {
+    /// Precedence-aware, flat-associative formatting helper so wide `&&` / `||` chains
+    /// emit without redundant nested parentheses and re-parse within `MAX_EXPR_DEPTH`.
+    fn fmt_with_prec(&self, f: &mut fmt::Formatter<'_>, parent_prec: u8) -> fmt::Result {
         match self {
             Self::Cmp(c) => write!(f, "arg{} {} {:#x}", c.arg, c.op, c.value),
             Self::MaskedEq { arg, mask, value } => {
@@ -255,10 +257,40 @@ impl fmt::Display for ArgExpr {
             Self::MaskedNe { arg, mask, value } => {
                 write!(f, "(arg{arg} & {mask:#x}) != {value:#x}")
             }
-            Self::And(a, b) => write!(f, "({a} && {b})"),
-            Self::Or(a, b) => write!(f, "({a} || {b})"),
             Self::Not(inner) => write!(f, "!({inner})"),
+            Self::And(a, b) => {
+                let wrap = parent_prec > 1;
+                if wrap {
+                    f.write_str("(")?;
+                }
+                a.fmt_with_prec(f, 1)?;
+                f.write_str(" && ")?;
+                b.fmt_with_prec(f, 1)?;
+                if wrap {
+                    f.write_str(")")?;
+                }
+                Ok(())
+            }
+            Self::Or(a, b) => {
+                let wrap = parent_prec > 0;
+                if wrap {
+                    f.write_str("(")?;
+                }
+                a.fmt_with_prec(f, 0)?;
+                f.write_str(" || ")?;
+                b.fmt_with_prec(f, 0)?;
+                if wrap {
+                    f.write_str(")")?;
+                }
+                Ok(())
+            }
         }
+    }
+}
+
+impl fmt::Display for ArgExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_prec(f, 0)
     }
 }
 

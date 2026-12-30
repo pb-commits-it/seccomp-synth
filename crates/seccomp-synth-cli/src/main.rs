@@ -12,6 +12,7 @@ use seccomp_synth::codegen::{
 };
 use seccomp_synth::dsl::{parse_caps, MAX_CAPS_BYTES};
 use seccomp_synth::format::{decode_raw_bpf, disassemble_cbpf, emit_c_header, encode_raw_bpf};
+use seccomp_synth::ir::normalize_policy;
 use seccomp_synth::linux_exec::exec_under_filter;
 use seccomp_synth::oci::compile_oci_json;
 use seccomp_synth::trace_ingest::{learn_from_trace, LearnOptions};
@@ -65,6 +66,9 @@ enum Cmd {
         /// Syscall BST dispatch strategy (raw-bpf / c-header).
         #[arg(long, value_enum, default_value_t = StrategyArg::Auto)]
         strategy: StrategyArg,
+        /// Normalize the policy through the canonical IR before compiling.
+        #[arg(long)]
+        canonical: bool,
         /// C identifier prefix for --format c-header.
         #[arg(long, default_value = "seccomp_filter")]
         symbol: String,
@@ -183,36 +187,36 @@ fn run(cli: Cli) -> Result<ExitCode, (u8, String)> {
             policy,
             format,
             strategy,
+            canonical,
             symbol,
             output,
         } => {
             let src = read_text_bounded(&policy, MAX_CAPS_BYTES)?;
             let ast = parse_caps(&src).map_err(|e| (1, e.to_string()))?;
+            let compile_opts =
+                CompileOptions::with_strategy(strategy.into()).with_normalize(canonical);
             match format {
                 CompileFormat::RawBpf => {
-                    let insns = compile_bpf_with_options(
-                        &ast,
-                        CompileOptions {
-                            strategy: strategy.into(),
-                        },
-                    )
-                    .map_err(map_compile_err)?;
+                    let insns =
+                        compile_bpf_with_options(&ast, compile_opts).map_err(map_compile_err)?;
                     let bytes = encode_raw_bpf(&insns).map_err(|e| (1, e.to_string()))?;
                     write_output(output.as_deref(), &bytes)?;
                 }
                 CompileFormat::CHeader => {
-                    let insns = compile_bpf_with_options(
-                        &ast,
-                        CompileOptions {
-                            strategy: strategy.into(),
-                        },
-                    )
-                    .map_err(map_compile_err)?;
+                    let insns =
+                        compile_bpf_with_options(&ast, compile_opts).map_err(map_compile_err)?;
                     let hdr = emit_c_header(&insns, &symbol).map_err(|e| (1, e.to_string()))?;
                     write_output(output.as_deref(), hdr.as_bytes())?;
                 }
                 CompileFormat::OciJson => {
-                    let json = compile_oci_json(&ast).map_err(map_compile_err)?;
+                    let target = if canonical {
+                        normalize_policy(&ast)
+                            .map_err(|e| (1, e.to_string()))?
+                            .to_policy_ast()
+                    } else {
+                        ast
+                    };
+                    let json = compile_oci_json(&target).map_err(map_compile_err)?;
                     write_output(output.as_deref(), json.as_bytes())?;
                 }
             }

@@ -5,7 +5,7 @@ use seccomp_synth::codegen::CompileError;
 use seccomp_synth::dsl::parse_caps;
 use seccomp_synth::format::{decode_raw_bpf, disassemble_cbpf, emit_c_header, encode_raw_bpf};
 use seccomp_synth::oci::{compile_oci_json, compile_oci_seccomp, eval_oci_seccomp};
-use seccomp_synth::vm::reference_spec_eval;
+use seccomp_synth::vm::{eval_cbpf, reference_spec_eval};
 use seccomp_synth::SeccompData;
 
 fn cli_bin() -> &'static str {
@@ -211,6 +211,93 @@ fn raw_bpf_c_header_disasm_and_cli_end_to_end() {
         Some(2),
         "expected exit 2 on unsupported OCI predicate"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn compile_canonical_flag_reduces_redundant_insns_and_keeps_v01_oci_golden_identical() {
+    let tmp = std::env::temp_dir().join(format!("seccomp-synth-canon-test-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let redundant_caps = r#"
+        policy "redundant" {
+            arch = x86_64;
+            default_action = errno(EPERM);
+            allow syscall read where arg0 < 0;
+            allow syscall write where arg0 >= 0 && arg1 <= 0xffffffffffffffff;
+            allow syscall write where arg2 == 99;
+            deny syscall close where arg0 == 5;
+            allow syscall getpid where (arg0 & 0) == 0;
+        }
+    "#;
+    let caps_path = tmp.join("redundant.caps");
+    let raw_bpf_path = tmp.join("raw.bpf");
+    let canon_bpf_path = tmp.join("canon.bpf");
+    std::fs::write(&caps_path, redundant_caps).unwrap();
+
+    let raw_out = Command::new(cli_bin())
+        .args([
+            "compile",
+            caps_path.to_str().unwrap(),
+            "--format",
+            "raw-bpf",
+            "-o",
+            raw_bpf_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run raw compile");
+    assert!(raw_out.status.success());
+
+    let canon_out = Command::new(cli_bin())
+        .args([
+            "compile",
+            caps_path.to_str().unwrap(),
+            "--canonical",
+            "--format",
+            "raw-bpf",
+            "-o",
+            canon_bpf_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run canonical compile");
+    assert!(canon_out.status.success());
+
+    let raw_insns = decode_raw_bpf(&std::fs::read(&raw_bpf_path).unwrap()).unwrap();
+    let canon_insns = decode_raw_bpf(&std::fs::read(&canon_bpf_path).unwrap()).unwrap();
+    assert!(
+        canon_insns.len() < raw_insns.len(),
+        "expected --canonical to shrink redundant filter ({} vs {})",
+        canon_insns.len(),
+        raw_insns.len()
+    );
+
+    for nr in [0i32, 1, 3, 39, 60] {
+        let probe = SeccompData {
+            nr,
+            arch: Arch::X86_64.audit_arch(),
+            instruction_pointer: 0,
+            args: [5, 10, 99, 0, 0, 0],
+        };
+        assert_eq!(
+            eval_cbpf(&canon_insns, &probe).unwrap(),
+            eval_cbpf(&raw_insns, &probe).unwrap()
+        );
+    }
+
+    // C1-d: Default compile_oci_json (without --canonical) preserves exact v0.1 JSON layout.
+    let golden_ast = parse_caps(
+        r#"
+        arch = x86_64
+        default_action = errno(EPERM)
+        allow syscall getpid
+        allow syscall ioctl where arg1 == 0x5401
+    "#,
+    )
+    .unwrap();
+    let oci_json = compile_oci_json(&golden_ast).unwrap();
+    let expected_golden = "{\n  \"defaultAction\": \"SCMP_ACT_ERRNO\",\n  \"defaultErrnoRet\": 1,\n  \"architectures\": [\n    \"SCMP_ARCH_X86_64\"\n  ],\n  \"syscalls\": [\n    {\n      \"names\": [\n        \"getpid\"\n      ],\n      \"action\": \"SCMP_ACT_ALLOW\"\n    },\n    {\n      \"names\": [\n        \"ioctl\"\n      ],\n      \"action\": \"SCMP_ACT_ALLOW\",\n      \"args\": [\n        {\n          \"index\": 1,\n          \"value\": 21505,\n          \"valueTwo\": 0,\n          \"op\": \"SCMP_CMP_EQ\"\n        }\n      ]\n    }\n  ]\n}";
+    assert_eq!(oci_json, expected_golden);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

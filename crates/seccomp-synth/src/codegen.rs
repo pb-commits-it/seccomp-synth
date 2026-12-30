@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use crate::arch::{Arch, X32_SYSCALL_BIT};
 use crate::dsl::{DslError, PolicyAst, PolicyRule, SECCOMP_RET_KILL_PROCESS};
+use crate::ir::{normalize_policy, CanonicalPolicy};
 use crate::vm::opcodes::{BPF_JEQ, BPF_JGE, BPF_JMP, BPF_K};
 use crate::vm::VerifyError;
 use crate::SockFilter;
@@ -38,6 +39,25 @@ pub enum DispatchStrategy {
 pub struct CompileOptions {
     /// Dispatch table strategy.
     pub strategy: DispatchStrategy,
+    /// When `true`, normalizes the policy through [`crate::ir::normalize_policy`] before
+    /// emitting cBPF. Defaults to `false` to preserve raw-AST compilation semantics.
+    pub normalize: bool,
+}
+
+impl CompileOptions {
+    /// Constructs compilation options with the given dispatch `strategy` and `normalize = false`.
+    pub const fn with_strategy(strategy: DispatchStrategy) -> Self {
+        Self {
+            strategy,
+            normalize: false,
+        }
+    }
+
+    /// Sets whether canonical IR normalization runs prior to cBPF code generation.
+    pub const fn with_normalize(mut self, normalize: bool) -> Self {
+        self.normalize = normalize;
+        self
+    }
 }
 
 /// Errors returned while compiling a `.caps` policy to cBPF or OCI JSON.
@@ -83,7 +103,7 @@ pub fn measure_dispatch_metrics(
     policy: &PolicyAst,
     strategy: DispatchStrategy,
 ) -> Result<DispatchMetrics, CompileError> {
-    let insns = compile_bpf_with_options(policy, CompileOptions { strategy })?;
+    let insns = compile_bpf_with_options(policy, CompileOptions::with_strategy(strategy))?;
     let stats = crate::vm::verify_cbpf(&insns).map_err(CompileError::VerificationFailed)?;
     Ok(DispatchMetrics {
         insn_count: stats.insn_count,
@@ -102,16 +122,34 @@ pub fn compile_bpf(policy: &PolicyAst) -> Result<Vec<SockFilter>, CompileError> 
 pub fn compile_bpf_linear(policy: &PolicyAst) -> Result<Vec<SockFilter>, CompileError> {
     compile_bpf_with_options(
         policy,
-        CompileOptions {
-            strategy: DispatchStrategy::Linear,
-        },
+        CompileOptions::with_strategy(DispatchStrategy::Linear),
     )
+}
+
+/// Compiles a pre-normalized [`CanonicalPolicy`] into a verified `sock_filter` cBPF program.
+pub fn compile_canonical_bpf(
+    policy: &CanonicalPolicy,
+    options: CompileOptions,
+) -> Result<Vec<SockFilter>, CompileError> {
+    let ast = policy.to_policy_ast();
+    compile_bpf_raw(&ast, options.strategy)
 }
 
 /// Compiles `policy` into a verified `sock_filter` cBPF program with explicit options.
 pub fn compile_bpf_with_options(
     policy: &PolicyAst,
     options: CompileOptions,
+) -> Result<Vec<SockFilter>, CompileError> {
+    if options.normalize {
+        let canonical = normalize_policy(policy)?;
+        return compile_canonical_bpf(&canonical, options);
+    }
+    compile_bpf_raw(policy, options.strategy)
+}
+
+fn compile_bpf_raw(
+    policy: &PolicyAst,
+    requested_strategy: DispatchStrategy,
 ) -> Result<Vec<SockFilter>, CompileError> {
     let expanded = policy.expand_capabilities()?;
     let mut clusters: BTreeMap<u32, Vec<&PolicyRule>> = BTreeMap::new();
@@ -128,7 +166,7 @@ pub fn compile_bpf_with_options(
         u32::MAX
     };
 
-    let strategy = match options.strategy {
+    let strategy = match requested_strategy {
         DispatchStrategy::Auto => {
             if policy.weights.is_empty() {
                 DispatchStrategy::BalancedBst

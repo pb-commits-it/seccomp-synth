@@ -65,9 +65,7 @@ fn main() {
         let lin = measure_dispatch_metrics(&p, DispatchStrategy::Linear).unwrap();
         let opt_prog = compile_bpf_with_options(
             &p,
-            CompileOptions {
-                strategy: DispatchStrategy::WeightedOptimalBst,
-            },
+            CompileOptions::with_strategy(DispatchStrategy::WeightedOptimalBst),
         )
         .unwrap();
         let hot = SeccompData {
@@ -95,7 +93,7 @@ fn main() {
             DispatchStrategy::Linear,
         ] {
             let m = measure_dispatch_metrics(&p, strat).unwrap();
-            let prog = compile_bpf_with_options(&p, CompileOptions { strategy: strat }).unwrap();
+            let prog = compile_bpf_with_options(&p, CompileOptions::with_strategy(strat)).unwrap();
             let gr_probe = SeccompData {
                 nr: 318,
                 arch: Arch::X86_64.audit_arch(),
@@ -157,30 +155,22 @@ fn measure_live_linux() {
     let p300 = live_profile(300);
     let bst80 = compile_bpf_with_options(
         &p80,
-        CompileOptions {
-            strategy: DispatchStrategy::BalancedBst,
-        },
+        CompileOptions::with_strategy(DispatchStrategy::BalancedBst),
     )
     .unwrap();
     let lin80 = compile_bpf_with_options(
         &p80,
-        CompileOptions {
-            strategy: DispatchStrategy::Linear,
-        },
+        CompileOptions::with_strategy(DispatchStrategy::Linear),
     )
     .unwrap();
     let bst300 = compile_bpf_with_options(
         &p300,
-        CompileOptions {
-            strategy: DispatchStrategy::BalancedBst,
-        },
+        CompileOptions::with_strategy(DispatchStrategy::BalancedBst),
     )
     .unwrap();
     let lin300 = compile_bpf_with_options(
         &p300,
-        CompileOptions {
-            strategy: DispatchStrategy::Linear,
-        },
+        CompileOptions::with_strategy(DispatchStrategy::Linear),
     )
     .unwrap();
 
