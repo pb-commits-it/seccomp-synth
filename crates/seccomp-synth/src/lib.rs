@@ -9,6 +9,7 @@
 pub mod arch;
 pub mod audit;
 pub mod codegen;
+pub mod diff;
 pub mod dsl;
 pub mod format;
 pub mod ir;
@@ -26,6 +27,10 @@ pub use crate::audit::{
 pub use crate::codegen::{
     compile_bpf, compile_bpf_linear, compile_bpf_with_options, compile_canonical_bpf,
     measure_dispatch_metrics, CompileError, CompileOptions, DispatchMetrics, DispatchStrategy,
+};
+pub use crate::diff::{
+    diff_policies, ActionTransition, ChangeKind, DefaultActionDiff, DiffError, DiffOptions,
+    DiffReport, SyscallDiff, MAX_DIFF_CUBE_OPS,
 };
 pub use crate::dsl::{parse_caps, PolicyAst, PolicyRule, SeccompAction};
 pub use crate::format::{decode_raw_bpf, disassemble_cbpf, emit_c_header, encode_raw_bpf};

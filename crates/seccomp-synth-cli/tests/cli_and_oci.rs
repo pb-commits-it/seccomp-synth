@@ -689,3 +689,96 @@ fn cli_learn_v02_multi_trace_oci_json_bundle_compression_and_permissive_rejectio
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cli_diff_regression_gate_exit_codes_and_cross_format_oci_vs_caps() {
+    let tmp = std::env::temp_dir().join(format!(
+        "seccomp-synth-diff-cli-test-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let base_json = tmp.join("base.json");
+    let tight_caps = tmp.join("tight.caps");
+    let wide_caps = tmp.join("wide.caps");
+    std::fs::write(
+        &base_json,
+        r#"{
+            "defaultAction": "SCMP_ACT_ERRNO",
+            "defaultErrnoRet": 1,
+            "architectures": ["SCMP_ARCH_X86_64"],
+            "syscalls": [
+                { "names": ["read", "write", "ioctl"], "action": "SCMP_ACT_ALLOW" },
+                { "names": ["socket"], "action": "SCMP_ACT_ALLOW", "args": [{ "index": 0, "value": 40, "op": "SCMP_CMP_NE" }] }
+            ]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &tight_caps,
+        "arch = x86_64\ndefault_action = errno(EPERM)\nallow syscall read\nallow syscall write\nallow syscall ioctl where arg1 == TCGETS\nallow syscall socket where arg0 == AF_INET\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &wide_caps,
+        "arch = x86_64\ndefault_action = errno(EPERM)\nallow syscall read\nallow syscall write\nallow syscall ioctl\nallow syscall socket\nallow syscall unshare\nallow syscall mount\n",
+    )
+    .unwrap();
+
+    // 1. Tightened .caps vs baseline .json -> exit 0!
+    let pass_out = Command::new(cli_bin())
+        .args([
+            "diff",
+            base_json.to_str().unwrap(),
+            tight_caps.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--fail-on-widening",
+            "--fail-on-new-findings",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        pass_out.status.code(),
+        Some(0),
+        "tightened diff should exit 0: {:?}",
+        pass_out
+    );
+    let pass_v: serde_json::Value = serde_json::from_slice(&pass_out.stdout).unwrap();
+    assert!(pass_v["resolved_audit_findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["rule_id"] == "SSA013"));
+
+    // 2. Widened .caps (unconditional socket allowing AF_VSOCK=40 + unshare + mount -> SEG001) -> exit 3!
+    let fail_out = Command::new(cli_bin())
+        .args([
+            "diff",
+            base_json.to_str().unwrap(),
+            wide_caps.to_str().unwrap(),
+            "--arch",
+            "x86_64",
+            "--fail-on-widening",
+            "--fail-on-new-findings",
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        fail_out.status.code(),
+        Some(3),
+        "widened diff should exit 3: {:?}",
+        fail_out
+    );
+    let sarif: serde_json::Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert!(results.iter().any(|r| r["ruleId"] == "SDIFF001"));
+    assert!(results.iter().any(|r| r["ruleId"] == "SEG001"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

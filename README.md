@@ -25,6 +25,7 @@ Hand-authoring Linux `seccomp-bpf` filters or copying stock container JSON profi
 | **Trace learner & `.caps` DSL** | `crates/seccomp-synth/src/trace_ingest.rs`, `crates/seccomp-synth/src/dsl.rs` | Streams one or more `strace -f` (`-y`/`-T`, per-stream `<unfinished ...>`/`<... resumed>` stitching), `perf trace`, and Linux `auditd` (`type=SYSCALL` `a0`..`a3` + `type=SECCOMP` `SECCOMP_RET_LOG`-only) logs into minimal hardened `.caps` or OCI JSON policies with balanced disjunctions (capped fail-closed at `128`), safe `socket` domain allowlisting, Moby `0x7E02_0000` `clone` masks, lossless action-checked `--compress-bundles`, and built-in audit self-checks |
 | **Canonical Policy IR** | `crates/seccomp-synth/src/ir.rs` | Semantics-preserving NNF normalizer (`CanonicalPolicy`): De Morgan negation pushdown, exact 64-bit `0`/`u64::MAX` & bitmask folding, syntactic complement reduction, fixpoint adjacent same-action coalescing (capped at `512` nodes), and trailing default-action elimination |
 | **64-bit Static & Escape-Graph Auditor** | `crates/seccomp-synth/src/audit.rs`, `crates/seccomp-synth/src/audit/graph.rs` | Sound `u64` interval `[lo, hi]` + known-bits (`tnum`) reduced domain with 64-bit disjoint cube subtraction and convex-hull over-approximation above `512` cubes: enforces `16` static audit rules (`SSA001`–`SSA016`, including fail-closed work-budget exhaustion `SSA016` at `1,000,000` cube ops) **plus** `6` composite container escape-graph co-reachability exposure chains (`SEG001`–`SEG006`) with verified 64-bit register witnesses and rich SARIF v2.1.0 output (`runs[0].graphs`, `relatedLocations`, `ruleIndex`, `security-severity`, host-free FNV-1a `partialFingerprints`) |
+| **Semantic Diff & Regression Gate** | `crates/seccomp-synth/src/diff.rs` | Exact 64-bit cube-partition comparison directly over raw expanded `.caps` or OCI `.json` rules (`MAX_DIFF_CUBE_OPS = 1,000,000`), permissiveness-lattice classification, self-verified concrete 64-bit witnesses, `SSA*`/`SEG*` audit deltas, SARIF v2.1.0 output (`SDIFF001`/`SDIFF002`), and CI `--fail-on-widening` / `--fail-on-new-findings` exit code `3` fail-closed gate |
 | **BST cBPF Codegen, VM & Differential Tester** | `crates/seccomp-synth/src/codegen.rs`, `crates/seccomp-synth/src/vm.rs`, `crates/seccomp-synth/src/vm/equiv.rs` | Hardwired `AUDIT_ARCH` prologue (plus `__X32_SYSCALL_BIT` guard on `x86_64`; `aarch64` checks `AUDIT_ARCH_AARCH64` only) -> `SECCOMP_RET_KILL_PROCESS`, interval-coalescing balanced BST + call-frequency weighted Optimal BST DP, exact 64-bit `(hi32, lo32)` predicates, reverse-order DAG emission with automatic `>255` `BPF_JA` trampolines, strict `BPF_MAXINSNS = 4096` verifier + pure-Rust cBPF interpreter, and multi-arch (`x86_64` + `aarch64`) differential VM equivalence testing (`seccomp-synth verify`: ABI guards, `instruction_pointer` & 64-bit high-word sweeps, seeded `SplitMix64` probes; exit `0` = no counterexample found in `N` probes) |
 | **Bidirectional OCI Importer & Emitters** | `crates/seccomp-synth/src/oci.rs`, `crates/seccomp-synth/src/oci/import.rs`, `crates/seccomp-synth/src/format.rs`, `crates/seccomp-synth/src/linux_exec.rs` | Fail-closed Docker/Moby & OCI `LinuxSeccomp` (`seccomp.json`) importer implementing a 6-step `runc`/`libseccomp` precedence pass (`archMap`, `"args": null`, omitted `valueTwo`, legacy `name`, Moby `includes`/`excludes` with `--cap-preset`/`--cap`/`--kernel-version`, `SCMP_ACT_KILL -> KillThread`, zero-panic `index >= 6`), plus raw LE `.bpf`, standalone C header, annotated disassembler, fail-closed OCI JSON export (exits `2` on unrepresentable predicates), and Linux `exec` |
 
@@ -48,10 +49,13 @@ seccomp-synth compile worker.caps --format oci-json -o seccomp.json
 seccomp-synth verify worker.caps worker.bpf --arch x86_64 --samples 10000
 seccomp-synth verify worker.caps --arch x86_64 --all-strategies --format json
 
-# 5. Inspect annotated cBPF disassembly
+# 5. Semantic policy diff & privilege-escalation CI regression gate (exits 0 clean, 1 error, 2 usage, 3 gate tripped)
+seccomp-synth diff seccomp.json worker.caps --arch x86_64 --fail-on-widening --fail-on-new-findings --format sarif
+
+# 6. Inspect annotated cBPF disassembly
 seccomp-synth disasm worker.bpf
 
-# 6. Execute a workload inside the live Linux seccomp(2) filter
+# 7. Execute a workload inside the live Linux seccomp(2) filter
 seccomp-synth exec worker.bpf -- python3 -c 'import json; print(json.dumps({"ok": True}))'
 ```
 

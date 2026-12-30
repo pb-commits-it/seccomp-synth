@@ -10,6 +10,7 @@ use seccomp_synth::audit::audit_policy;
 use seccomp_synth::codegen::{
     compile_bpf_with_options, CompileError, CompileOptions, DispatchStrategy,
 };
+use seccomp_synth::diff::{diff_policies, DiffOptions};
 use seccomp_synth::dsl::{parse_caps, PolicyAst, SeccompAction, MAX_CAPS_BYTES};
 use seccomp_synth::format::{decode_raw_bpf, disassemble_cbpf, emit_c_header, encode_raw_bpf};
 use seccomp_synth::ir::normalize_policy;
@@ -197,6 +198,33 @@ enum Cmd {
         format: VerifyFormat,
         #[command(flatten)]
         import_opts: OciImportCliArgs,
+    },
+    /// Exact 64-bit semantic policy diff & privilege-escalation regression gate (exits 3 on gate fail).
+    Diff {
+        /// Baseline policy (.caps or OCI seccomp.json).
+        base: PathBuf,
+        /// Candidate/head policy (.caps or OCI seccomp.json).
+        head: PathBuf,
+        /// Input policy format (auto detects .json extension or leading '{' per file).
+        #[arg(long, value_enum, default_value_t = InputFormatArg::Auto)]
+        input_format: InputFormatArg,
+        /// Target 64-bit Linux architecture when importing OCI seccomp.json.
+        #[arg(long, default_value = "x86_64")]
+        arch: Arch,
+        #[command(flatten)]
+        import_opts: OciImportCliArgs,
+        /// Output report format (text, json, or sarif).
+        #[arg(long, value_enum, default_value_t = AuditFormat::Text)]
+        format: AuditFormat,
+        /// Exit 3 if head widens execution (or if diff soundness is degraded).
+        #[arg(long)]
+        fail_on_widening: bool,
+        /// Exit 3 if head introduces any new High or Critical SSA*/SEG* audit finding.
+        #[arg(long)]
+        fail_on_new_findings: bool,
+        /// Treat EnforcementWeakened transitions (e.g. kill_process -> errno, log -> allow) as widening.
+        #[arg(long)]
+        strict_actions: bool,
     },
     /// Verify and disassemble a raw sock_filter binary file.
     Disasm {
@@ -524,6 +552,37 @@ fn run(cli: Cli) -> Result<ExitCode, (u8, String)> {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
+            })
+        }
+        Cmd::Diff {
+            base,
+            head,
+            input_format,
+            arch,
+            import_opts,
+            format,
+            fail_on_widening,
+            fail_on_new_findings,
+            strict_actions,
+        } => {
+            let base_ast = load_policy_input(&base, input_format, arch, &import_opts)?;
+            let head_ast = load_policy_input(&head, input_format, arch, &import_opts)?;
+            let report = diff_policies(&base_ast, &head_ast, DiffOptions::default())
+                .map_err(|e| (1, e.to_string()))?;
+            let rendered = match format {
+                AuditFormat::Text => report.to_text(),
+                AuditFormat::Json => report.to_json().map_err(|e| (1, e.to_string()))?,
+                AuditFormat::Sarif => report
+                    .to_sarif_json(&normalize_sarif_uri(&base), &normalize_sarif_uri(&head))
+                    .map_err(|e| (1, e.to_string()))?,
+            };
+            write_output(None, rendered.as_bytes())?;
+            let gate_tripped = (fail_on_widening && report.has_widening(strict_actions))
+                || (fail_on_new_findings && report.has_new_high_or_critical_findings());
+            Ok(if gate_tripped {
+                ExitCode::from(3)
+            } else {
+                ExitCode::SUCCESS
             })
         }
         Cmd::Disasm { bpf } => {
